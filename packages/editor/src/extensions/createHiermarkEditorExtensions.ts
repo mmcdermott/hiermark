@@ -10,6 +10,7 @@ import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 
 import { BlockId } from "./block-id";
 import { HiermarkMarkdown } from "./markdown";
+import { HiermarkHtmlBlock, HiermarkHtmlInline } from "./raw-html";
 import { HiermarkCodeBlock } from "./code-block";
 import { HiermarkBlockMath, HiermarkInlineMath, type HiermarkMathClick } from "./math";
 import { ImageUpload, type ImageUploadContext } from "./image-upload";
@@ -126,6 +127,9 @@ export function createHiermarkEditorExtensions(
       ...(isAllowedLinkHref ? { isAllowedLinkHref } : {}),
     }),
     Placeholder.configure({ placeholder }),
+    // HTML the schema cannot represent, kept verbatim (see HiermarkMarkdown).
+    HiermarkHtmlInline,
+    HiermarkHtmlBlock,
     HiermarkMarkdown,
     BlockId.configure(blockIdTypes ? { types: blockIdTypes } : {}),
   ];

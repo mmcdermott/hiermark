@@ -100,6 +100,31 @@
   border-color: var(--hiermark-accent);
 }
 
+/* HTML the editor does not model, kept verbatim and shown as its source. */
+.hiermark-editor .hiermark-raw-html,
+.hiermark-editor .hiermark-raw-html-block {
+  font-family: var(--hiermark-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.85em;
+  color: var(--hiermark-text-muted, #6b7280);
+  background: var(--hiermark-code-bg, rgba(127, 127, 127, 0.12));
+  border-radius: 4px;
+}
+
+.hiermark-editor .hiermark-raw-html {
+  padding: 0 0.25em;
+}
+
+.hiermark-editor .hiermark-raw-html-block {
+  padding: 0.4em 0.6em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.hiermark-editor .hiermark-raw-html.ProseMirror-selectednode,
+.hiermark-editor .hiermark-raw-html-block.ProseMirror-selectednode {
+  outline: 2px solid var(--hiermark-accent);
+}
+
 .hiermark-editor .ProseMirror > * {
   margin: 0.5em 0;
 }
