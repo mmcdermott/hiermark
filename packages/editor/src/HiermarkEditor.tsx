@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import type { EditorState } from "@tiptap/pm/state";
+import { Selection, type EditorState } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { createPortal } from "react-dom";
 import * as Y from "yjs";
@@ -45,6 +45,7 @@ import { isSafeUri } from "./extensions/sanitize";
 import { stripStableIds } from "./markdown/stable-id";
 import { surfaceSnapshotFromDoc } from "./snapshot/getHiermarkSurfaceSnapshot";
 import { collectBlockIdentities, planBlockIdRestore } from "./snapshot/blockIdentity";
+import { isHiermarkBlockNode } from "./snapshot/blockTreePolicy";
 import { devWarn } from "./devWarn";
 import type {
   HiermarkAnnotationEdit,
@@ -112,13 +113,38 @@ function randomCaretColor(): string {
   return CARET_COLORS[Math.floor(Math.random() * CARET_COLORS.length)]!;
 }
 
+/**
+ * The block the caret is in, as the snapshot names it. A paragraph inside a
+ * list item / quote / table cell carries its own `dataBlockId` but is not a
+ * Hiermark block (it is its container's text), so the walk skips to the first
+ * ancestor the snapshot reports — otherwise hosts get an id no snapshot holds.
+ */
 function activeBlockIdAt(state: EditorState): HiermarkBlockId | null {
   const $head = state.selection.$head;
   for (let d = $head.depth; d > 0; d--) {
-    const id = $head.node(d).attrs?.dataBlockId as string | null;
+    const node = $head.node(d);
+    if (!isHiermarkBlockNode(node, $head.node(d - 1))) continue;
+    const id = node.attrs?.dataBlockId as string | null;
     if (id) return id;
   }
   return null;
+}
+
+/**
+ * Focus the editor with the caret in the first text position inside the block
+ * at `pos`. `pos + 1` itself is a text position only for a textblock; in a
+ * list item, quote or table it sits between nodes, where typing would insert
+ * a new paragraph (or table row) ahead of the block's own text.
+ */
+function focusInsideBlock(editor: Editor, pos: number): void {
+  editor
+    .chain()
+    .focus()
+    .command(({ tr }) => {
+      tr.setSelection(Selection.near(tr.doc.resolve(pos + 1), 1));
+      return true;
+    })
+    .run();
 }
 
 /**
@@ -744,11 +770,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       focusBlock(blockId, opts) {
         const pos = findBlockPos(editor.state.doc, blockId);
         if (pos == null) return;
-        editor
-          .chain()
-          .focus()
-          .setTextSelection(pos + 1)
-          .run();
+        focusInsideBlock(editor, pos);
         if (opts?.scroll) this.scrollBlockIntoView(blockId);
       },
       scrollBlockIntoView(blockId, opts) {
@@ -854,11 +876,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     if (!editor || typeof target !== "string" || target === "start" || target === "end") return;
     const pos = findBlockPos(editor.state.doc, target);
     if (pos == null) return;
-    editor
-      .chain()
-      .focus()
-      .setTextSelection(pos + 1)
-      .run();
+    focusInsideBlock(editor, pos);
   }, [editor]);
 
   // Declarative revision swap: when `revision` changes after mount, re-apply
