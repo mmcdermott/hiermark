@@ -79,22 +79,44 @@ export function buildProjectionContext<SurfaceMeta = unknown, EdgeMeta = unknown
 }
 
 /**
- * Sort a surface's outgoing edges by (source-block preorder rank, fromBlockId,
- * edge.order) (spec §6.10 rules 3–4). Stale anchors — blocks no longer in the
- * parent snapshot — sort last rather than throwing.
+ * Sort a surface's outgoing edges by (source-block rank, edge.order) (spec
+ * §6.10 rules 3–4), keeping every same-anchor sibling group contiguous.
+ *
+ * The block rank comes from the parent's live editor snapshot when it has one
+ * (a surface whose editor has mounted this session), otherwise from the
+ * host-supplied `blockOrder` for that surface. Anchors with no rank — stale
+ * anchors, or a parent with neither source — sort after the ranked ones, by
+ * their group's lowest `edge.order` and then by the position of the group's
+ * first edge in `branchEdges`. Block-id strings are never compared: they carry
+ * no document order, and using them reshuffled a column the first time its
+ * parent was opened.
  */
 function sortOutgoing<EdgeMeta>(
   edges: HiermarkBranchEdge<EdgeMeta>[],
   snapshot: HiermarkSurfaceSnapshot | undefined,
+  blockOrder: readonly string[] | undefined,
 ): HiermarkBranchEdge<EdgeMeta>[] {
+  if (edges.length < 2) return edges;
   const blockRank = new Map<string, number>();
-  snapshot?.blockOrder.forEach((id, i) => blockRank.set(id, i));
+  (snapshot?.blockOrder ?? blockOrder)?.forEach((id, i) => {
+    if (!blockRank.has(id)) blockRank.set(id, i);
+  });
+  // Per anchor block: lowest edge order + first index in the input array.
+  const group = new Map<string, { minOrder: number; firstIndex: number }>();
+  edges.forEach((e, i) => {
+    const g = group.get(e.fromBlockId);
+    if (!g) group.set(e.fromBlockId, { minOrder: e.order, firstIndex: i });
+    else if (e.order < g.minOrder) g.minOrder = e.order;
+  });
   return [...edges].sort((a, b) => {
+    if (a.fromBlockId === b.fromBlockId) return a.order - b.order;
     const ar = blockRank.get(a.fromBlockId) ?? Number.MAX_SAFE_INTEGER;
     const br = blockRank.get(b.fromBlockId) ?? Number.MAX_SAFE_INTEGER;
     if (ar !== br) return ar - br;
-    if (a.fromBlockId !== b.fromBlockId) return a.fromBlockId.localeCompare(b.fromBlockId);
-    return a.order - b.order;
+    const ag = group.get(a.fromBlockId)!;
+    const bg = group.get(b.fromBlockId)!;
+    if (ag.minOrder !== bg.minOrder) return ag.minOrder - bg.minOrder;
+    return ag.firstIndex - bg.firstIndex;
   });
 }
 
@@ -113,7 +135,8 @@ export function projectHiermarkColumns<SurfaceMeta = unknown, EdgeMeta = unknown
 
 /**
  * BFS the surface tree into depth-banded columns, ordering each parent's
- * children by source-block preorder (from `input.snapshotsBySurfaceId`). Reuses
+ * children by source-block preorder (from `input.snapshotsBySurfaceId`, falling
+ * back to `input.blockOrderBySurfaceId`). Reuses
  * the precomputed per-surface items in `ctx`, so a snapshot-only update re-runs
  * just this ordering pass — not the index/active-path/display-mode work in
  * {@link buildProjectionContext}.
@@ -143,6 +166,7 @@ export function projectColumnsFromContext<SurfaceMeta = unknown, EdgeMeta = unkn
       const outgoing = sortOutgoing(
         childEdgesBySurface.get(surfaceId) ?? [],
         input.snapshotsBySurfaceId[surfaceId],
+        input.blockOrderBySurfaceId?.[surfaceId],
       );
       for (const edge of outgoing) {
         if (!visited.has(edge.toSurfaceId) && input.surfaces[edge.toSurfaceId]) {
@@ -187,6 +211,7 @@ export function projectColumnsFromContext<SurfaceMeta = unknown, EdgeMeta = unkn
         const outgoing = sortOutgoing(
           childEdgesBySurface.get(surfaceId) ?? [],
           input.snapshotsBySurfaceId[surfaceId],
+          input.blockOrderBySurfaceId?.[surfaceId],
         );
         for (const edge of outgoing) {
           if (!visited.has(edge.toSurfaceId) && input.surfaces[edge.toSurfaceId]) {

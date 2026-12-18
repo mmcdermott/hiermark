@@ -306,6 +306,35 @@ describe("action-layer behavior guards", () => {
     expect(createSiblingSurface.mock.calls[0]![0].order).toBe(3);
   });
 
+  it("reorderSiblings refuses a list that is not a permutation of the whole sibling group (#119)", async () => {
+    const reorderBranchSiblings = vi.fn(async () => []);
+    const actionsRef = { current: null as HiermarkCanvasActions | null };
+    const edges: HiermarkBranchEdge[] = ["e0", "e1", "e2"].map((id, order) => ({
+      id,
+      fromSurfaceId: "s_root",
+      fromBlockId: "blk_1",
+      toSurfaceId: `s_${id}`,
+      order,
+    }));
+    render(
+      <Harness
+        actionsRef={actionsRef}
+        handlers={makeHandlers({ reorderBranchSiblings })}
+        branchEdges={edges}
+      />,
+    );
+    await waitFor(() => expect(actionsRef.current).not.toBeNull());
+    const reorder = (ids: string[]) =>
+      act(() => actionsRef.current!.reorderSiblings("s_root", "blk_1", ids));
+    // Partial (a stale order captured before e2 was added), duplicated, unknown.
+    expect(await reorder(["e1", "e0"])).toBe(false);
+    expect(await reorder(["e1", "e0", "e0"])).toBe(false);
+    expect(await reorder(["e1", "e0", "e9"])).toBe(false);
+    expect(reorderBranchSiblings).not.toHaveBeenCalled();
+    expect(await reorder(["e2", "e1", "e0"])).toBe(true);
+    expect(reorderBranchSiblings).toHaveBeenCalledTimes(1);
+  });
+
   it("reorderSiblings resolves true on success and false on handler rejection", async () => {
     const actionsRef = { current: null as HiermarkCanvasActions | null };
     const edges: HiermarkBranchEdge[] = [

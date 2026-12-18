@@ -750,3 +750,11 @@ pre.block code {
   --doc-chip-bg: #24242f;
   color-scheme: dark;
 }
+
+/* The Playwright canvas fixture (?fixture=canvas): a bounded-height canvas that
+   scrolls on its own, like a host that gives the canvas a fixed pane. */
+.canvas-fixture-canvas {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}

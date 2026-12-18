@@ -96,11 +96,22 @@ export interface HiermarkActivePath {
   anchorBlockIds: HiermarkBlockId[];
 }
 
+/**
+ * Document-order block ids per surface, supplied by the host (see
+ * {@link HiermarkCanvasProps.blockOrderBySurfaceId}).
+ */
+export type HiermarkBlockOrderBySurfaceId = Record<
+  HiermarkSurfaceId,
+  readonly HiermarkBlockId[] | undefined
+>;
+
 export interface HiermarkProjectionInput<SurfaceMeta = unknown, EdgeMeta = unknown> {
   rootSurfaceId: HiermarkSurfaceId;
   surfaces: Record<HiermarkSurfaceId, HiermarkSurface<SurfaceMeta>>;
   branchEdges: HiermarkBranchEdge<EdgeMeta>[];
   snapshotsBySurfaceId: Record<HiermarkSurfaceId, HiermarkSurfaceSnapshot | undefined>;
+  /** See {@link HiermarkCanvasProps.blockOrderBySurfaceId}. */
+  blockOrderBySurfaceId?: HiermarkBlockOrderBySurfaceId | undefined;
   activeSurfaceId: HiermarkSurfaceId;
   activeBlockId?: HiermarkBlockId | null;
   collapsedSurfaceIds?: Set<HiermarkSurfaceId>;
@@ -121,6 +132,12 @@ export interface HiermarkCanvasLayoutConfig {
   columnGap: number;
   surfaceGap: number;
   padding: number;
+  /**
+   * Width of the column holding the active surface: `"expanded"` (default)
+   * widens it to `expandedColumnWidth` and lets it grow into free space;
+   * `"normal"` keeps it at `columnWidth`. Either way the active surface mounts
+   * a full editor — the mode never makes it a preview card.
+   */
   activeColumnMode: "expanded" | "normal";
   /**
    * How surfaces that aren't the active one are shown. `"expanded"` keeps every
@@ -173,6 +190,48 @@ export interface HiermarkCanvasBehaviorConfig {
   enableKeyboardNavigation: boolean;
   branchPolicy: HiermarkBranchPolicy;
   deleteSurfacePolicy: HiermarkDeleteSurfacePolicy;
+  /**
+   * Where keyboard focus goes after the canvas activates a surface the host
+   * just created (a branch or a sibling). `"editor"` (default) moves the caret
+   * into the new surface's editor as soon as it mounts, so the user can type
+   * immediately. `"none"` leaves focus where it is.
+   *
+   * Even with `"editor"`, the canvas yields to the host: if a text input,
+   * textarea, select or contenteditable outside the source surface has focus
+   * when the create handler resolves, or takes focus before the new editor
+   * mounts (e.g. a title input the host focuses itself), the canvas does not
+   * move focus.
+   */
+  focusCreatedSurface: "editor" | "none";
+  /** Quiet time after the last edit before `handlers.saveSurface` is called. Default 800. */
+  saveDebounceMs: number;
+  /**
+   * Delay before the first retry of a save that failed (or that the host
+   * deferred by resolving `false`); doubles on each further attempt up to
+   * `saveRetryMaxDelayMs`. `0` disables automatic retries (the surface stays
+   * dirty until the next edit or an explicit `flush`). Default 1000.
+   */
+  saveRetryDelayMs: number;
+  /** Upper bound of the retry backoff. Default 30000. */
+  saveRetryMaxDelayMs: number;
+  /**
+   * Whether a change that arrived from a collaborator (an editor change event
+   * with `origin: "remote"`, `@hiermark/editor` >= 0.6) marks the surface dirty
+   * and schedules a save. Off by default: the client that typed the change
+   * saves it, so every other connected client would only repeat that save on
+   * each peer keystroke. Editors that do not report an origin are always
+   * treated as local. Default false.
+   */
+  saveRemoteChanges: boolean;
+  /**
+   * How long the canvas waits for a topology handler (create branch / sibling,
+   * reorder, delete) before giving up: it clears the pending state, reports
+   * `{ timedOut: true }` through `onOperationError`, and ignores whatever the
+   * handler does afterwards (a surface it creates late still shows up through
+   * your props, it is just not activated). `0` waits indefinitely. Default
+   * 60000.
+   */
+  operationTimeoutMs: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +302,22 @@ export interface HiermarkCanvasHandlers<SurfaceMeta = unknown, EdgeMeta = unknow
     event: HiermarkReorderBranchSiblingsEvent,
   ): Promise<HiermarkBranchEdge<EdgeMeta>[]>;
   deleteSurface?(event: HiermarkDeleteSurfaceEvent): Promise<void>;
-  saveSurface?(event: HiermarkEditorSavePayload): Promise<void>;
+  /**
+   * Persist a surface's content. The canvas calls it a short while after the
+   * user stops typing (`behavior.saveDebounceMs`), when an edited surface's
+   * editor goes away, and on {@link HiermarkCanvasHandle.flush}. Calls for one
+   * surface never overlap, and the newest content always wins.
+   *
+   * - **Resolve** (with nothing, or `true`) when the content is saved.
+   * - **Reject** when the save failed: the surface stays dirty, the canvas
+   *   reports it through `onOperationError` (once per failure streak) and
+   *   retries with exponential backoff (`behavior.saveRetryDelayMs`).
+   * - **Resolve `false`** when you chose not to save right now (for example
+   *   "the collaboration layer has not synced yet"): the surface stays dirty
+   *   and is asked again with the same backoff, without an error report. Call
+   *   `flush(surfaceId)` on the canvas handle to be asked immediately.
+   */
+  saveSurface?(event: HiermarkEditorSavePayload): Promise<void | boolean>;
   updateSurfaceSnapshot?(event: {
     surfaceId: HiermarkSurfaceId;
     snapshot: HiermarkSurfaceSnapshot;
@@ -269,7 +343,12 @@ export interface HiermarkSurfaceHeaderProps<SurfaceMeta = unknown, EdgeMeta = un
   collapsed: boolean;
   /** Collapse / expand this surface — the default header's ▾/▸ toggle. */
   onToggleCollapsed: () => void;
-  /** A save is in flight for this surface (the default header's spinner). */
+  /**
+   * A topology operation (create / reorder / delete) started from this surface
+   * is in flight — the default header shows a spinner. The surface itself
+   * stays fully interactive: show progress on your affordance, do not lock
+   * the surface.
+   */
   pending: boolean;
   /**
    * Spread onto the element that should act as the drag handle for sibling
@@ -373,6 +452,26 @@ export interface HiermarkCanvasSlots<SurfaceMeta = unknown, EdgeMeta = unknown> 
 // Component props + handle (spec §6.3, §6.12)
 // ---------------------------------------------------------------------------
 
+/**
+ * Where a surface's content stands relative to the host's storage:
+ * - `"saved"` — nothing unsaved (also the state of a surface never edited).
+ * - `"dirty"` — edited, not yet saved: waiting out the debounce, or the host
+ *   deferred the save (resolved `false`) and a retry is scheduled.
+ * - `"saving"` — `handlers.saveSurface` is in flight.
+ * - `"failed"` — the last attempt was rejected; still unsaved, retry scheduled.
+ */
+export type HiermarkSurfaceSaveState = "saved" | "dirty" | "saving" | "failed";
+
+/** Payload of {@link HiermarkCanvasProps.onSaveStateChange}. */
+export interface HiermarkSaveStateEvent {
+  surfaceId: HiermarkSurfaceId;
+  state: HiermarkSurfaceSaveState;
+  /** Consecutive unsuccessful attempts so far (0 once saved). */
+  attempt: number;
+  /** The rejection, when `state` is `"failed"`. */
+  error?: unknown;
+}
+
 export interface HiermarkCanvasHandle {
   /** Activate a surface (and scroll it into view). */
   focusSurface(surfaceId: HiermarkSurfaceId): void;
@@ -395,6 +494,28 @@ export interface HiermarkCanvasHandle {
    * layer instead.
    */
   getSurfaceEditor(surfaceId: HiermarkSurfaceId): HiermarkEditorHandle | null;
+  /**
+   * Save unsaved edits **now** — skipping the debounce and any retry backoff —
+   * for one surface, or for every surface when `surfaceId` is omitted. The
+   * promise resolves once those saves have settled: `true` when nothing is
+   * left unsaved, `false` when a save was rejected or deferred (the surface is
+   * still dirty and the canvas keeps retrying). It never rejects.
+   *
+   * `{ force: true }` also saves a surface with no unsaved edits, provided its
+   * editor is mounted.
+   *
+   * Await it before reading state the save feeds (a server projection), and
+   * call it when a precondition you deferred on (resolving `false` from
+   * `saveSurface`) becomes true.
+   */
+  flush(surfaceId?: HiermarkSurfaceId, options?: { force?: boolean }): Promise<boolean>;
+  /**
+   * Whether a surface (or, with no argument, any surface) has edits that have
+   * not reached the host yet — including a save currently in flight.
+   */
+  isDirty(surfaceId?: HiermarkSurfaceId): boolean;
+  /** The current save state of a surface (`"saved"` if it was never edited). */
+  getSaveState(surfaceId: HiermarkSurfaceId): HiermarkSurfaceSaveState;
 }
 
 export type HiermarkCanvasOperationType =
@@ -418,6 +539,11 @@ export interface HiermarkCanvasOperationError {
   blocked?: boolean;
   /** Human-readable reason when `blocked`. */
   reason?: string;
+  /**
+   * Set when the host handler did not settle within
+   * `behavior.operationTimeoutMs`; `error` then describes the timeout.
+   */
+  timedOut?: boolean;
 }
 
 /**
@@ -450,10 +576,33 @@ export type HiermarkCanvasEditorDefaults = Partial<
   >
 >;
 
+/** Payload of {@link HiermarkCanvasProps.onActiveChange}. */
+export interface HiermarkActiveChangeEvent {
+  surfaceId: HiermarkSurfaceId;
+  blockId?: HiermarkBlockId | null;
+  /** `"surface"`: the active surface changed. `"block"`: same surface, different block. */
+  reason: "surface" | "block";
+}
+
 export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> {
   rootSurfaceId: HiermarkSurfaceId;
   surfaces: Record<HiermarkSurfaceId, HiermarkSurface<SurfaceMeta>>;
   branchEdges: HiermarkBranchEdge<EdgeMeta>[];
+
+  /**
+   * The ids of each surface's blocks in document order, for surfaces whose
+   * editor has not mounted yet. A child column is ordered by where its anchor
+   * blocks sit in the parent document; the canvas learns that from a mounted
+   * editor's snapshot, which only exists for surfaces opened this session.
+   * Supply the order you already know (e.g. from your block table) and child
+   * columns are in document order from the first paint, instead of
+   * reshuffling when the parent is first opened. Ids of blocks that anchor no
+   * branch may be omitted. A live editor snapshot takes precedence; with
+   * neither, anchors fall back to `edge.order` and then `branchEdges` order.
+   *
+   * Keep the object referentially stable between renders (memoize it).
+   */
+  blockOrderBySurfaceId?: HiermarkBlockOrderBySurfaceId;
 
   activeSurfaceId?: HiermarkSurfaceId;
   activeBlockId?: HiermarkBlockId | null;
@@ -462,7 +611,20 @@ export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> 
   behavior?: Partial<HiermarkCanvasBehaviorConfig>;
   slots?: HiermarkCanvasSlots<SurfaceMeta, EdgeMeta>;
 
+  /** Editor props applied to **every** canvas-mounted editor. */
   editorDefaults?: HiermarkCanvasEditorDefaults;
+  /**
+   * Editor props for **one** surface, layered over `editorDefaults` (a shallow
+   * merge, per prop). Use it for anything that must differ per surface — most
+   * importantly `collaboration`: with several editors mounted at once
+   * (`layout.inactiveColumnMode: "expanded"`) a single `editorDefaults` object
+   * would bind them all to the same `documentName`.
+   *
+   * Called once per surface object and resolver identity (so pass a stable
+   * function — `useCallback` — or every surface re-resolves on each render).
+   * Return `undefined` to add nothing.
+   */
+  editorProps?: (surface: HiermarkSurface<SurfaceMeta>) => HiermarkCanvasEditorDefaults | undefined;
   annotationRegistry?: HiermarkAnnotationRegistry;
   annotationContext?: unknown;
 
@@ -470,10 +632,30 @@ export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> 
   className?: string;
 
   onReady?: (handle: HiermarkCanvasHandle) => void;
-  onActiveChange?: (active: {
+  /**
+   * Called on **every** activation: when another surface becomes active and
+   * also each time the caret moves to a different block inside the active
+   * surface. `reason` says which: `"surface"` when the active surface changed,
+   * `"block"` when only the block did. To react to surface changes only (e.g.
+   * to reset per-surface UI), check `reason` or use
+   * {@link HiermarkCanvasProps.onActiveSurfaceChange}.
+   */
+  onActiveChange?: (active: HiermarkActiveChangeEvent) => void;
+  /**
+   * Called only when the active **surface** changes — never for caret moves
+   * between blocks of the same surface.
+   */
+  onActiveSurfaceChange?: (event: {
     surfaceId: HiermarkSurfaceId;
-    blockId?: HiermarkBlockId | null;
+    previousSurfaceId: HiermarkSurfaceId;
   }) => void;
+  /**
+   * Called whenever a surface's save state changes (see
+   * {@link HiermarkSurfaceSaveState}) — the signal for an honest
+   * saved / saving / unsaved / failed indicator. A repeated failure fires
+   * again with a higher `attempt`.
+   */
+  onSaveStateChange?: (event: HiermarkSaveStateEvent) => void;
   /**
    * Called when a topology/save operation is rejected by a host handler, or
    * refused package-side (e.g. a delete blocked by `deleteSurfacePolicy`).

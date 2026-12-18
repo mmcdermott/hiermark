@@ -159,8 +159,11 @@
 .hiermark-surface-mode-hidden {
   display: none;
 }
-.hiermark-surface-pending {
-  opacity: 0.6;
+/* A pending topology operation is shown on the header (the spinner below),
+   never by locking the surface: the user may be typing in it, and a handler
+   that is slow — or never settles — must not freeze their document. */
+.hiermark-surface-pending .hiermark-surface-delete {
+  opacity: 0.5;
   pointer-events: none;
 }
 /* Visible (not just dimmed) pending affordance in the surface header. */

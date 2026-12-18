@@ -69,7 +69,10 @@ export function pickDisplayMode(
 
   switch (pathState) {
     case "active":
-      return layout.activeColumnMode === "expanded" ? "expanded" : "card";
+      // The active surface ALWAYS mounts its editor. `activeColumnMode` only
+      // decides whether its column widens (see the canvas's column class);
+      // mapping "normal" to a preview card made the canvas read-only.
+      return "expanded";
     case "ancestor":
     case "sibling":
     case "descendant":

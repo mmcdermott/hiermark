@@ -8,7 +8,7 @@
   {
     "name": "@hiermark/canvas ESM (gzip)",
     "path": "packages/canvas/dist/index.js",
-    "limit": "18 kB",
+    "limit": "22 kB",
     "gzip": true
   }
 ]

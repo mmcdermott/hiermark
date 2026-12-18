@@ -1,0 +1,50 @@
+import { describe, it, expect } from "vitest";
+import { previewText } from "../src/previewText";
+
+const md = (markdown: string) => previewText({ kind: "markdown", markdown });
+
+describe("previewText (#121)", () => {
+  it("keeps punctuation that belongs to the words", () => {
+    expect(md("few-shot learning on MIMIC-IV")).toBe("few-shot learning on MIMIC-IV");
+    expect(md("an early-warning score > 0.5 for `snake_case_name`")).toBe(
+      "an early-warning score > 0.5 for snake_case_name",
+    );
+    expect(md("2 * 3 = 6 and a_b_c")).toBe("2 * 3 = 6 and a_b_c");
+    expect(md("C# and F# -- both")).toBe("C# and F# -- both");
+  });
+
+  it("strips leading block markers", () => {
+    expect(md("# Title\n\n## Sub-title")).toBe("Title Sub-title");
+    expect(md("> quoted\n> > nested")).toBe("quoted nested");
+    expect(md("- one\n* two\n+ three\n  - nested-item")).toBe("one two three nested-item");
+    expect(md("1. first\n2) second")).toBe("first second");
+    expect(md("- [ ] todo\n- [x] done-item")).toBe("todo done-item");
+    expect(md("---\n\ntext\n\n***")).toBe("text");
+  });
+
+  it("strips paired emphasis and code markers only", () => {
+    expect(md("**bold** and *it* and __b__ and _i_ and ~~gone~~")).toBe(
+      "bold and it and b and i and gone",
+    );
+    expect(md("***both*** `code-span`")).toBe("both code-span");
+    expect(md("```ts\nconst a_b = 1;\n```")).toBe("const a_b = 1;");
+  });
+
+  it("drops the editor's id comments and collapses whitespace", () => {
+    expect(md("Para <!-- hiermark:block=blk_1 -->\n\n\nnext   line")).toBe("Para next line");
+  });
+
+  it("reads tiptap-json text as-is and truncates to 240 characters", () => {
+    expect(
+      previewText({
+        kind: "tiptap-json",
+        json: {
+          type: "doc",
+          content: [{ type: "paragraph", content: [{ type: "text", text: "few-shot a_b" }] }],
+        },
+      }),
+    ).toBe("few-shot a_b");
+    expect(md("x".repeat(500))).toHaveLength(240);
+    expect(previewText({ kind: "markdown" })).toBe("");
+  });
+});

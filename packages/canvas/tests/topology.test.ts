@@ -100,6 +100,110 @@ describe("projectHiermarkColumns", () => {
     expect(cols[1]!.items.map((i) => i.surface.id)).toEqual(["s_a2", "s_a", "s_b"]);
   });
 
+  describe("child order before the parent's editor has mounted (#112)", () => {
+    // Document order is zzz then aaa — the opposite of the id strings.
+    const lateSurfaces: Record<HiermarkSurfaceId, HiermarkSurface> = {
+      s_root: surface("s_root", "blk_root"),
+      s_first: surface("s_first"),
+      s_second: surface("s_second"),
+    };
+    const lateEdges: HiermarkBranchEdge[] = [
+      {
+        id: "e1",
+        fromSurfaceId: "s_root",
+        fromBlockId: "blk_zzz",
+        toSurfaceId: "s_first",
+        order: 0,
+      },
+      {
+        id: "e2",
+        fromSurfaceId: "s_root",
+        fromBlockId: "blk_aaa",
+        toSurfaceId: "s_second",
+        order: 0,
+      },
+    ];
+    const project = (
+      extra: Partial<Parameters<typeof projectHiermarkColumns>[0]> = {},
+      branchEdges = lateEdges,
+    ) =>
+      projectHiermarkColumns({
+        rootSurfaceId: "s_root",
+        surfaces: lateSurfaces,
+        branchEdges,
+        snapshotsBySurfaceId: {},
+        activeSurfaceId: "s_first", // the root's editor never mounted
+        ...extra,
+      })[1]!.items.map((i) => i.surface.id);
+
+    it("uses the host-supplied block order when there is no snapshot", () => {
+      expect(
+        project({ blockOrderBySurfaceId: { s_root: ["blk_root", "blk_zzz", "blk_aaa"] } }),
+      ).toEqual(["s_first", "s_second"]);
+      expect(
+        project({ blockOrderBySurfaceId: { s_root: ["blk_root", "blk_aaa", "blk_zzz"] } }),
+      ).toEqual(["s_second", "s_first"]);
+    });
+
+    it("never falls back to comparing block-id strings: edge order, then the edges' own order", () => {
+      // No snapshot, no host order: the two anchors tie on edge.order, so the
+      // host's edge array order decides (it used to be localeCompare → aaa first).
+      expect(project()).toEqual(["s_first", "s_second"]);
+      expect(project({}, [...lateEdges].reverse())).toEqual(["s_second", "s_first"]);
+      // A lower edge.order wins over array position.
+      expect(
+        project({}, [
+          { ...lateEdges[0]!, order: 5 },
+          { ...lateEdges[1]!, order: 2 },
+        ]),
+      ).toEqual(["s_second", "s_first"]);
+    });
+
+    it("a live snapshot still wins over the host-supplied order", () => {
+      expect(
+        project({
+          blockOrderBySurfaceId: { s_root: ["blk_root", "blk_aaa", "blk_zzz"] },
+          snapshotsBySurfaceId: { s_root: snapshot("s_root", ["blk_root", "blk_zzz", "blk_aaa"]) },
+        }),
+      ).toEqual(["s_first", "s_second"]);
+    });
+
+    it("keeps same-anchor siblings together and in edge order when unranked", () => {
+      const three: HiermarkBranchEdge[] = [
+        {
+          id: "e1",
+          fromSurfaceId: "s_root",
+          fromBlockId: "blk_zzz",
+          toSurfaceId: "s_first",
+          order: 1,
+        },
+        {
+          id: "e2",
+          fromSurfaceId: "s_root",
+          fromBlockId: "blk_aaa",
+          toSurfaceId: "s_second",
+          order: 0,
+        },
+        {
+          id: "e3",
+          fromSurfaceId: "s_root",
+          fromBlockId: "blk_zzz",
+          toSurfaceId: "s_third",
+          order: 0,
+        },
+      ];
+      const cols = projectHiermarkColumns({
+        rootSurfaceId: "s_root",
+        surfaces: { ...lateSurfaces, s_third: surface("s_third") },
+        branchEdges: three,
+        snapshotsBySurfaceId: {},
+        activeSurfaceId: "s_first",
+      });
+      // zzz's group (min order 0, first in the array) leads; inside it 0 then 1.
+      expect(cols[1]!.items.map((i) => i.surface.id)).toEqual(["s_third", "s_first", "s_second"]);
+    });
+  });
+
   it("marks active, ancestor, sibling, and unrelated path states", () => {
     const cols = projectHiermarkColumns({
       rootSurfaceId: "s_root",
@@ -209,6 +313,15 @@ describe("pickDisplayMode (collapse preserves active path)", () => {
   });
   it("compacts collapsed unrelated surfaces to a rail/hidden", () => {
     expect(["rail", "hidden"]).toContain(pickDisplayMode("unrelated", true, layout));
+  });
+  it('always gives the ACTIVE surface an editor, even with activeColumnMode "normal" (#120)', () => {
+    // "normal" only stops the active column from widening. It used to turn the
+    // active surface into a preview card, leaving the canvas silently read-only.
+    const normal = resolveLayout({ activeColumnMode: "normal" });
+    expect(pickDisplayMode("active", false, normal)).toBe("expanded");
+    expect(pickDisplayMode("sibling", false, normal)).toBe("card");
+    // Collapsing still wins.
+    expect(pickDisplayMode("active", true, normal)).toBe("rail");
   });
   it('keeps every surface expanded when inactiveColumnMode is "expanded"', () => {
     const all = resolveLayout({ inactiveColumnMode: "expanded" });

@@ -85,6 +85,87 @@ describe("HiermarkCanvas", () => {
     expect(ids).toEqual(["s_a", "s_b"]);
   });
 
+  it("orders an unvisited parent's children by blockOrderBySurfaceId (#112)", async () => {
+    // The active surface is a grandchild, so s_mid's editor never mounts and
+    // the canvas has no snapshot for it. Document order is zzz, then aaa.
+    const surfaces = {
+      s_root: surface("s_root", "# Root", "Root"),
+      s_mid: surface("s_mid", "# Mid", "Mid"),
+      s_one: surface("s_one", "# One", "One"),
+      s_two: surface("s_two", "# Two", "Two"),
+    };
+    const edges: HiermarkBranchEdge[] = [
+      { id: "e_m", fromSurfaceId: "s_root", fromBlockId: "blk_r", toSurfaceId: "s_mid", order: 0 },
+      { id: "e_2", fromSurfaceId: "s_mid", fromBlockId: "blk_aaa", toSurfaceId: "s_two", order: 0 },
+      { id: "e_1", fromSurfaceId: "s_mid", fromBlockId: "blk_zzz", toSurfaceId: "s_one", order: 0 },
+    ];
+    const { container } = render(
+      <HiermarkCanvas
+        rootSurfaceId="s_root"
+        surfaces={surfaces}
+        branchEdges={edges}
+        blockOrderBySurfaceId={{ s_mid: ["blk_zzz", "blk_aaa"] }}
+        activeSurfaceId="s_root"
+        layout={{ inactiveColumnMode: "card" }}
+        handlers={makeHandlers()}
+      />,
+    );
+    await waitFor(() => expect(container.querySelectorAll(".hiermark-column")).toHaveLength(3));
+    const ids = [
+      ...container.querySelectorAll(".hiermark-column")[2]!.querySelectorAll(".hiermark-surface"),
+    ].map((el) => el.getAttribute("data-surface-id"));
+    expect(ids).toEqual(["s_one", "s_two"]);
+  });
+
+  it('mounts an editor for the active surface with activeColumnMode "normal" (#120)', async () => {
+    const { container } = render(
+      <HiermarkCanvas
+        rootSurfaceId="s_root"
+        surfaces={{ s_root: surface("s_root", "# Root\n\nBody text.", "Root") }}
+        branchEdges={[]}
+        layout={{ activeColumnMode: "normal" }}
+        handlers={makeHandlers()}
+      />,
+    );
+    await waitFor(() => expect(container.querySelector(".tiptap")).not.toBeNull());
+    // The mode only affects the column's width: no widening class.
+    expect(container.querySelector(".hiermark-column-active")).toBeNull();
+  });
+
+  it("card previews keep hyphens and underscores that are part of the text (#121)", async () => {
+    const { container } = render(
+      <HiermarkCanvas
+        rootSurfaceId="s_root"
+        surfaces={{
+          s_root: surface("s_root", "# Root", "Root"),
+          s_a: surface(
+            "s_a",
+            "## Few-shot results\n\n- **MIMIC-IV** early-warning scores use `snake_case` ids\n> quoted _well_",
+            "A",
+          ),
+        }}
+        branchEdges={[
+          {
+            id: "e_a",
+            fromSurfaceId: "s_root",
+            fromBlockId: "blk_x",
+            toSurfaceId: "s_a",
+            order: 0,
+          },
+        ]}
+        handlers={makeHandlers()}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        container.querySelector('[data-surface-id="s_a"] .hiermark-surface-preview'),
+      ).not.toBeNull(),
+    );
+    expect(
+      container.querySelector('[data-surface-id="s_a"] .hiermark-surface-preview')!.textContent,
+    ).toBe("Few-shot results MIMIC-IV early-warning scores use snake_case ids quoted well");
+  });
+
   it("calls createSurfaceFromBlock when a branch button is clicked", async () => {
     const handlers = makeHandlers();
     const { container } = render(
@@ -144,19 +225,43 @@ describe("HiermarkCanvas", () => {
     });
   });
 
-  it("scrolls the selected block's branch child into view and the active surface to start", async () => {
+  it("reveals the selected block's branch child horizontally and never re-scrolls for new edges", async () => {
+    // jsdom has no layout: give the surfaces rects so the reveal has a distance
+    // to cover. s_b sits 900px right of the canvas's left edge.
     const recorded: { id: string | null; inline?: string }[] = [];
-    const orig = Element.prototype.scrollIntoView;
+    const origScroll = Element.prototype.scrollIntoView;
+    const origRect = Element.prototype.getBoundingClientRect;
     (
       Element.prototype as unknown as { scrollIntoView: (o?: ScrollIntoViewOptions) => void }
     ).scrollIntoView = function (this: Element, opts?: ScrollIntoViewOptions) {
       recorded.push({ id: this.getAttribute("data-surface-id"), inline: opts?.inline });
+    };
+    Element.prototype.getBoundingClientRect = function (this: Element) {
+      const id = this.getAttribute("data-surface-id");
+      const left = id === "s_b" ? 900 : id === "s_a" ? 700 : 0;
+      return {
+        x: left,
+        y: 0,
+        left,
+        top: 0,
+        right: left + 300,
+        bottom: 200,
+        width: 300,
+        height: 200,
+        toJSON() {},
+      } as DOMRect;
     };
     try {
       let handle: HiermarkCanvasHandle | null = null;
       const rootJson = {
         type: "doc",
         content: [
+          // Above every heading, so no ancestor block of it has a branch.
+          {
+            type: "paragraph",
+            attrs: { dataBlockId: "blk_plain" },
+            content: [{ type: "text", text: "no branch here" }],
+          },
           {
             type: "heading",
             attrs: { level: 2, dataBlockId: "blk_A" },
@@ -169,52 +274,67 @@ describe("HiermarkCanvas", () => {
           },
         ],
       };
-      render(
+      const surfaces = {
+        s_root: {
+          id: "s_root",
+          rootBlockId: "blk_root",
+          title: "Root",
+          content: { kind: "tiptap-json" as const, json: rootJson },
+        },
+        s_a: surface("s_a", "# A branch", "A"),
+        s_b: surface("s_b", "# B branch", "B"),
+      };
+      const edges: HiermarkBranchEdge[] = [
+        { id: "e_a", fromSurfaceId: "s_root", fromBlockId: "blk_A", toSurfaceId: "s_a", order: 0 },
+        { id: "e_b", fromSurfaceId: "s_root", fromBlockId: "blk_B", toSurfaceId: "s_b", order: 0 },
+      ];
+      const handlers = makeHandlers();
+      const ui = (branchEdges: HiermarkBranchEdge[]) => (
         <HiermarkCanvas
           rootSurfaceId="s_root"
-          surfaces={{
-            s_root: {
-              id: "s_root",
-              rootBlockId: "blk_root",
-              title: "Root",
-              content: { kind: "tiptap-json", json: rootJson },
-            },
-            s_a: surface("s_a", "# A branch", "A"),
-            s_b: surface("s_b", "# B branch", "B"),
-          }}
-          branchEdges={[
-            {
-              id: "e_a",
-              fromSurfaceId: "s_root",
-              fromBlockId: "blk_A",
-              toSurfaceId: "s_a",
-              order: 0,
-            },
-            {
-              id: "e_b",
-              fromSurfaceId: "s_root",
-              fromBlockId: "blk_B",
-              toSurfaceId: "s_b",
-              order: 0,
-            },
-          ]}
-          activeSurfaceId="s_root"
-          handlers={makeHandlers()}
+          surfaces={surfaces}
+          branchEdges={branchEdges}
+          handlers={handlers}
           onReady={(h) => {
             handle = h;
           }}
-        />,
+        />
       );
+      const { container, rerender } = render(ui(edges));
       await waitFor(() => expect(handle).not.toBeNull());
+      const root = container.querySelector<HTMLElement>(".hiermark-canvas")!;
       recorded.length = 0;
-      // Select block B → its branch child s_b is revealed; the active surface
-      // scrolls to the start.
+      root.scrollLeft = 0;
+
+      // Select block B → its branch child s_b is revealed by scrolling the
+      // canvas HORIZONTALLY. (This test used to assert `scrollIntoView` on the
+      // child, which also scrolled the shared vertical axis — hiermark #108.)
       handle!.focusBlock("s_root", "blk_B");
-      await waitFor(() => expect(recorded.some((r) => r.id === "s_b")).toBe(true));
-      expect(recorded.some((r) => r.id === "s_a")).toBe(false);
+      // 900 minus the canvas's 24px left padding.
+      await waitFor(() => expect(root.scrollLeft).toBe(876));
+      expect(recorded.some((r) => r.id === "s_a" || r.id === "s_b")).toBe(false);
+      // The explicit handle call still brings the surface itself to the start.
       expect(recorded.some((r) => r.id === "s_root" && r.inline === "start")).toBe(true);
+
+      // A host that hands over a NEW edges array (a refetch after a save) must
+      // not trigger another scroll.
+      recorded.length = 0;
+      root.scrollLeft = 0;
+      rerender(ui([...edges]));
+      rerender(ui(edges.map((e) => ({ ...e }))));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(root.scrollLeft).toBe(0);
+      expect(recorded).toEqual([]);
+
+      // A block with no branch in its ancestry reveals nothing: there is no
+      // "first child of the surface" fallback.
+      handle!.focusBlock("s_root", "blk_plain");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(root.scrollLeft).toBe(0);
+      expect(recorded.some((r) => r.id === "s_a" || r.id === "s_b")).toBe(false);
     } finally {
-      Element.prototype.scrollIntoView = orig;
+      Element.prototype.scrollIntoView = origScroll;
+      Element.prototype.getBoundingClientRect = origRect;
     }
   });
 
@@ -274,7 +394,11 @@ describe("HiermarkCanvas", () => {
       container.querySelector<HTMLElement>('[data-surface-id="s_b"] .hiermark-surface-open')!,
     );
     await waitFor(() =>
-      expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_b", blockId: null }),
+      expect(onActiveChange).toHaveBeenLastCalledWith({
+        surfaceId: "s_b",
+        blockId: null,
+        reason: "surface",
+      }),
     );
 
     // Delete A (ancestor of active B).
@@ -286,7 +410,11 @@ describe("HiermarkCanvas", () => {
 
     // Active must fall back to A's parent (root), not stay on the orphaned B.
     await waitFor(() =>
-      expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_root", blockId: null }),
+      expect(onActiveChange).toHaveBeenLastCalledWith({
+        surfaceId: "s_root",
+        blockId: null,
+        reason: "surface",
+      }),
     );
   });
 
@@ -312,10 +440,18 @@ describe("HiermarkCanvas", () => {
     const canvasEl = container.querySelector<HTMLElement>(".hiermark-canvas")!;
 
     fireEvent.keyDown(canvasEl, { key: "ArrowRight", altKey: true });
-    expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenLastCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
 
     fireEvent.keyDown(canvasEl, { key: "ArrowLeft", altKey: true });
-    expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_root", blockId: null });
+    expect(onActiveChange).toHaveBeenLastCalledWith({
+      surfaceId: "s_root",
+      blockId: null,
+      reason: "surface",
+    });
   });
 
   it("collapses a surface via its header toggle", async () => {
@@ -403,7 +539,11 @@ describe("HiermarkCanvas", () => {
       '[data-surface-id="s_a"] .hiermark-surface-body',
     )!;
     fireEvent.mouseDown(body);
-    expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenLastCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
   });
 
   it("applies the appearance class on the canvas root", async () => {
@@ -815,6 +955,10 @@ describe("HiermarkCanvas", () => {
       expect(open).not.toBeNull();
     });
     fireEvent.click(open!);
-    expect(onActiveChange).toHaveBeenCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
   });
 });

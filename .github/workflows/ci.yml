@@ -75,7 +75,11 @@ jobs:
   # color contrast that jsdom can't see. Serves the production build via
   # `vite preview` (started by Playwright's webServer).
   e2e:
-    runs-on: ubuntu-latest
+    # Pinned: `ubuntu-latest` now resolves to 26.04, which Playwright 1.60 cannot
+    # install Chromium on ("does not support chromium on ubuntu26.04-x64"), so
+    # the job failed before running a single spec. Return to ubuntu-latest once
+    # @playwright/test is upgraded to a release that supports it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
