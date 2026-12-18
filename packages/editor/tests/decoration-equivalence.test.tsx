@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
 import { cleanup, act, waitFor } from "@testing-library/react";
-import type { Editor } from "@tiptap/core";
+import { Editor as TiptapEditor, Extension, type Editor } from "@tiptap/core";
 import { CodeBlockLowlight } from "@tiptap/extension-code-block-lowlight";
 import { Plugin, type EditorState } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
@@ -9,8 +9,9 @@ import * as Y from "yjs";
 import { annotationLayerKey } from "../src/annotations/plugin";
 import { createExampleAnnotationRegistry } from "../src/annotations/recognizers";
 import { blockFoldKey } from "../src/extensions/block-fold";
-import { blockGutterKey } from "../src/extensions/block-gutter";
+import { BlockGutter, blockGutterKey } from "../src/extensions/block-gutter";
 import { hiermarkLowlight } from "../src/extensions/code-block";
+import { createHiermarkEditorExtensions } from "../src/extensions/createHiermarkEditorExtensions";
 import { diffDocs } from "../src/extensions/doc-diff";
 import { isHiermarkBlockNode } from "../src/snapshot/blockTreePolicy";
 import type { HiermarkAnnotationRegistry, HiermarkEditorProps } from "../src/types";
@@ -746,6 +747,53 @@ describe("syntax highlighting decides exactly as the stock plugin does", () => {
         editor.state.tr.setBlockType(2, 2, editor.schema.nodes.codeBlock!, { language: "js" }),
       ),
     );
+  });
+});
+
+describe("the hiermark-block class with someone else's node view", () => {
+  it("falls back to a decoration for a block type another node view renders", async () => {
+    // A plugin ahead of the gutter's supplies its own paragraph view, so the
+    // gutter's never runs for paragraphs.
+    const Custom = Extension.create({
+      name: "customParagraphView",
+      priority: 1000,
+      addProseMirrorPlugins() {
+        return [
+          new Plugin({
+            props: {
+              nodeViews: {
+                paragraph: () => {
+                  const dom = document.createElement("p");
+                  dom.className = "custom";
+                  return { dom, contentDOM: dom };
+                },
+              },
+            },
+          }),
+        ];
+      },
+    });
+    const editor = new TiptapEditor({
+      element: document.createElement("div"),
+      extensions: [...createHiermarkEditorExtensions(), BlockGutter, Custom],
+      content: "<h1>Title</h1><p>one</p><ul><li><p>item</p></li></ul><p>two</p>",
+    });
+    await waitFor(() => {
+      const dom = editor.view.dom;
+      expect(dom.querySelectorAll("p.custom")).toHaveLength(3);
+      // Top-level paragraphs are classed (by decoration); the item's is not.
+      expect(dom.querySelectorAll(":scope > p.custom.hiermark-block")).toHaveLength(2);
+      expect(dom.querySelectorAll("li p.hiermark-block")).toHaveLength(0);
+      // The types the gutter's own view still renders are classed by it.
+      expect(dom.querySelectorAll("h1.hiermark-block, li.hiermark-block")).toHaveLength(2);
+    });
+    // And it stays right through edits.
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+    editor.commands.keyboardShortcut("Enter");
+    editor.commands.insertContent("three");
+    expect(editor.view.dom.querySelectorAll(":scope > p.custom.hiermark-block")).toHaveLength(3);
+    expectDom(editor, "custom paragraph view");
+    editor.destroy();
   });
 });
 

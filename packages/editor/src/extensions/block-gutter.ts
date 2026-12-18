@@ -1,5 +1,5 @@
 import { Extension } from "@tiptap/core";
-import { DOMSerializer, type Node as PMNode } from "@tiptap/pm/model";
+import { DOMSerializer, type DOMOutputSpec, type Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type NodeViewConstructor } from "@tiptap/pm/view";
 
@@ -66,6 +66,13 @@ interface GutterState {
  * level.
  */
 const VIEW_CLASSED = ["paragraph", "heading", "blockquote", "listItem"];
+
+const renderSpec = DOMSerializer.renderSpec as (
+  doc: Document,
+  spec: DOMOutputSpec,
+  xmlNS: null,
+  attrs: PMNode["attrs"],
+) => ReturnType<typeof DOMSerializer.renderSpec>;
 
 const idOf = (node: PMNode): string | null => (node.attrs?.dataBlockId as string | null) ?? null;
 
@@ -223,10 +230,9 @@ function update(
   const ctx = getContext();
   let decoSet = value.decoSet.map(diff.mapping, doc);
   if (diff.text) {
-    // Typing leaves the block set, order and ids alone. Branch modes (and with
-    // them the document-level affordance) can still change — for the built-in
-    // policies only when a block becomes empty or stops being empty; a host
-    // policy FUNCTION may read the text.
+    // Typing leaves the block set, order and ids alone. Branch modes can still
+    // change — for the built-in policies only when a block becomes empty or
+    // stops being empty; a host policy FUNCTION may read the text.
     const modesMayChange =
       typeof ctx?.branchPolicy === "function" ||
       emptinessChanged(diff.text.before, diff.text.after);
@@ -262,7 +268,9 @@ function blockClassViews(): Record<string, NodeViewConstructor> {
     return at.pos === pos && at.index < doc.childCount;
   };
   const view: NodeViewConstructor = (node, editorView, getPos) => {
-    const { dom, contentDOM } = DOMSerializer.renderSpec(document, node.type.spec.toDOM!(node));
+    // The same call ProseMirror makes for a node without a view (the attrs
+    // argument is its guard against attribute values posing as DOM specs).
+    const { dom, contentDOM } = renderSpec(document, node.type.spec.toDOM!(node), null, node.attrs);
     if (
       idOf(node) &&
       (node.type.name !== "paragraph" || topLevel(editorView.state.doc, getPos()))

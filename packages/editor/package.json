@@ -60,6 +60,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:run": "vitest run",
+    "bench": "vitest run --config vitest.bench.config.ts --disable-console-intercept",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src"
   },
