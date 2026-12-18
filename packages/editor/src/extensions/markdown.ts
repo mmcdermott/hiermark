@@ -156,6 +156,20 @@ function escapeBlockMarkers(markdown: string): string {
     .join("\n");
 }
 
+/** `$` characters in a textblock's literal (non-code) text, and whether it holds math. */
+function dollarStats(schema: Schema, parent: JSONContent): { dollars: number; math: boolean } {
+  let dollars = 0;
+  let math = false;
+  for (const child of parent.content ?? []) {
+    if (child.type === "inlineMath") math = true;
+    else if (child.type === "text" && child.text) {
+      if ((child.marks ?? []).some((m) => schema.marks[m.type]?.spec.code)) continue;
+      for (const ch of child.text) if (ch === "$") dollars += 1;
+    }
+  }
+  return { dollars, math };
+}
+
 function installHiermarkMarkdown(manager: MarkdownManager, editor: Editor): void {
   const internals = manager as unknown as ManagerInternals;
 
@@ -170,9 +184,22 @@ function installHiermarkMarkdown(manager: MarkdownManager, editor: Editor): void
   manager.serialize = (doc: JSONContent): string =>
     serialize(doc && typeof doc === "object" ? prepareForSerialize(doc) : doc);
 
+  const dollarCache = new WeakMap<JSONContent, { dollars: number; math: boolean }>();
   const encodeText = internals.encodeTextForMarkdown.bind(internals);
   internals.encodeTextForMarkdown = (text, node, parentNode) => {
     let out = encodeText(text, node, parentNode);
+    const schema = editor.schema;
+    const inCode =
+      !!(parentNode?.type && schema.nodes[parentNode.type]?.spec.code) ||
+      (node.marks ?? []).some((m) => schema.marks[m.type]?.spec.code);
+    if (!inCode && parentNode && out.includes("$")) {
+      // One lone `$` cannot open math, so it is left as typed; as soon as a
+      // second `$` (or a math node) shares the block, every literal one is
+      // escaped so no pair can be read back as `$…$`.
+      let stats = dollarCache.get(parentNode);
+      if (!stats) dollarCache.set(parentNode, (stats = dollarStats(schema, parentNode)));
+      if (stats.dollars > 1 || stats.math) out = out.replace(/\$/g, "\\$");
+    }
     // A GFM table row splits on every unescaped `|`, inside code spans too.
     if ((node as Flagged)[IN_TABLE]) out = out.replace(/\|/g, "\\|");
     return out;
@@ -192,8 +219,8 @@ function installHiermarkMarkdown(manager: MarkdownManager, editor: Editor): void
  *
  * - parse: soft breaks collapse to spaces, unrepresentable HTML is kept
  *   verbatim, and the result is fitted to the schema before use;
- * - serialize: table-cell pipes and block markers at the start of a paragraph
- *   are escaped, and a URL linked to itself is written as an
+ * - serialize: table-cell pipes, block markers at the start of a paragraph and
+ *   literal `$` are escaped, and a URL linked to itself is written as an
  *   autolink.
  *
  * The stock extension parses the initial content inside its own

@@ -124,3 +124,27 @@ describe("soft line breaks (#143)", () => {
     expect(textOf(doc.content[0])).toBe("a\nb");
   });
 });
+
+describe("dollar amounts are not math (#125)", () => {
+  it.each([
+    "It costs $5 and then $10 more.",
+    "From $20,000 to $30,000.",
+    "Either $5 or $ 6 or 7$.",
+    "A $5-$10 range.",
+  ])("%j stays text and survives a reload", async (md) => {
+    const { doc } = await reparse(md);
+    expect(JSON.stringify(doc)).not.toContain("inlineMath");
+    expect(textOf(doc.content[0])).toBe(md);
+  });
+
+  it("still parses real inline math, next to a price", async () => {
+    const { doc, out } = await reparse("Pay $5 for $E=mc^2$ and $a^2 + b^2$.");
+    const p = doc.content[0] as { content: { type: string; attrs?: { latex: string } }[] };
+    expect(p.content.filter((n) => n.type === "inlineMath").map((n) => n.attrs!.latex)).toEqual([
+      "E=mc^2",
+      "a^2 + b^2",
+    ]);
+    expect(textOf(p)).toBe("Pay $5 for  and .");
+    expect(out).toContain("$E=mc^2$");
+  });
+});
