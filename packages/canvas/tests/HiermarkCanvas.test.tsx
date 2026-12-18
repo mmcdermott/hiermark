@@ -132,6 +132,40 @@ describe("HiermarkCanvas", () => {
     expect(container.querySelector(".hiermark-column-active")).toBeNull();
   });
 
+  it("card previews keep hyphens and underscores that are part of the text (#121)", async () => {
+    const { container } = render(
+      <HiermarkCanvas
+        rootSurfaceId="s_root"
+        surfaces={{
+          s_root: surface("s_root", "# Root", "Root"),
+          s_a: surface(
+            "s_a",
+            "## Few-shot results\n\n- **MIMIC-IV** early-warning scores use `snake_case` ids\n> quoted _well_",
+            "A",
+          ),
+        }}
+        branchEdges={[
+          {
+            id: "e_a",
+            fromSurfaceId: "s_root",
+            fromBlockId: "blk_x",
+            toSurfaceId: "s_a",
+            order: 0,
+          },
+        ]}
+        handlers={makeHandlers()}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        container.querySelector('[data-surface-id="s_a"] .hiermark-surface-preview'),
+      ).not.toBeNull(),
+    );
+    expect(
+      container.querySelector('[data-surface-id="s_a"] .hiermark-surface-preview')!.textContent,
+    ).toBe("Few-shot results MIMIC-IV early-warning scores use snake_case ids quoted well");
+  });
+
   it("calls createSurfaceFromBlock when a branch button is clicked", async () => {
     const handlers = makeHandlers();
     const { container } = render(

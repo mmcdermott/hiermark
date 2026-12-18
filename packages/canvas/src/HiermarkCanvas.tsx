@@ -37,6 +37,7 @@ import {
 
 import { resolveBehavior, resolveLayout } from "./defaults";
 import { devWarn } from "./devWarn";
+import { previewText } from "./previewText";
 import { SaveController } from "./saveController";
 import { buildIndices, collectDescendants } from "./topology/buildIndices";
 import { useHiermarkCanvas, type HiermarkCanvasActions } from "./useHiermarkCanvas";
@@ -551,29 +552,6 @@ function OutlineBody({
       })}
     </ul>
   );
-}
-
-/** Recursively collect text from a Tiptap/ProseMirror JSON document so a card
- * preview isn't blank when a surface was persisted as `tiptap-json`. */
-function tiptapText(node: unknown): string {
-  if (!node || typeof node !== "object") return "";
-  const n = node as { text?: unknown; content?: unknown };
-  if (typeof n.text === "string") return n.text;
-  if (Array.isArray(n.content)) return n.content.map(tiptapText).join(" ");
-  return "";
-}
-
-function previewText(content: { kind: string; markdown?: string; json?: unknown }): string {
-  const clean = (s: string) =>
-    s
-      .replace(/[#>*_`-]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 240);
-  if (content.kind === "markdown" && content.markdown) return clean(content.markdown);
-  if (content.kind === "tiptap-json" && content.json !== undefined)
-    return clean(tiptapText(content.json));
-  return "";
 }
 
 interface ColumnGroup {
