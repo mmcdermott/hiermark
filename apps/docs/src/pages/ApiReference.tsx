@@ -133,7 +133,7 @@ const CANVAS_API: ApiEntry[] = [
     name: "HiermarkCanvasHandle (onReady)",
     kind: "type",
     summary:
-      "Imperative canvas API: focusSurface / focusBlock / scrollSurfaceIntoView / revealChildren / getActivePath / getColumns.",
+      "Imperative canvas API: focusSurface / focusBlock / scrollSurfaceIntoView / revealChildren / getActivePath / getColumns / getSurfaceEditor, plus saving: flush(surfaceId?) (save now, resolves true when nothing is left unsaved), isDirty(surfaceId?) and getSaveState(surfaceId).",
   },
 ];
 
