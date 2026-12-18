@@ -21,6 +21,7 @@ import {
 import type {
   HiermarkActivePath,
   HiermarkCanvasColumn,
+  HiermarkCanvasOperationError,
   HiermarkCanvasOperationType,
   HiermarkCanvasProps,
   HiermarkSurfaceId,
@@ -99,14 +100,19 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // one surface don't clear its pending state when the first settles.
   const [pendingCounts, setPendingCounts] = useState<Record<HiermarkSurfaceId, number>>({});
   const pendingSurfaceIds = useMemo(() => new Set(Object.keys(pendingCounts)), [pendingCounts]);
-  const onActiveChange = props.onActiveChange;
+  // Every action reads the host's props at CALL time through this ref, so the
+  // action functions keep one identity for the life of the canvas. A host that
+  // passes inline callbacks / a fresh `handlers` object on each render (most
+  // do) therefore does not invalidate the actions — which is what lets the
+  // surface components stay memoized across caret moves.
+  const live = useRef({ props, behavior });
+  live.current = { props, behavior };
   // Keep live refs so async callbacks don't read stale edges / active id.
   const edgesRef = useRef(props.branchEdges);
   edgesRef.current = props.branchEdges;
   const activeRef = useRef(activeSurfaceId);
   activeRef.current = activeSurfaceId;
 
-  const onActiveSurfaceChange = props.onActiveSurfaceChange;
   const activate = useCallback(
     (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null = null) => {
       // Compare against the live active surface (two activations in one tick
@@ -117,29 +123,31 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       activeRef.current = surfaceId;
       setInternalActiveSurface(surfaceId);
       setInternalActiveBlock(blockId);
+      const { onActiveChange, onActiveSurfaceChange } = live.current.props;
       onActiveChange?.({ surfaceId, blockId, reason });
       if (reason === "surface") onActiveSurfaceChange?.({ surfaceId, previousSurfaceId });
     },
-    [onActiveChange, onActiveSurfaceChange],
+    [],
   );
 
-  const onOperationError = props.onOperationError;
+  const onOperationError = useCallback(
+    (error: HiermarkCanvasOperationError) => live.current.props.onOperationError?.(error),
+    [],
+  );
   const updateSnapshot = useCallback(
     (surfaceId: HiermarkSurfaceId, snapshot: HiermarkSurfaceSnapshot) => {
       setSnapshots((prev) =>
         prev[surfaceId] === snapshot ? prev : { ...prev, [surfaceId]: snapshot },
       );
-      const run = props.handlers.updateSurfaceSnapshot;
+      const run = live.current.props.handlers.updateSurfaceSnapshot;
       if (!run) return;
       // Route sync throws AND async rejections to onOperationError — a host
       // persisting snapshots must never produce an unhandled rejection.
       void Promise.resolve()
         .then(() => run({ surfaceId, snapshot }))
-        .catch((error: unknown) =>
-          onOperationError?.({ type: "update-snapshot", surfaceId, error }),
-        );
+        .catch((error: unknown) => onOperationError({ type: "update-snapshot", surfaceId, error }));
     },
-    [props.handlers, onOperationError],
+    [onOperationError],
   );
 
   const toggleCollapsed = useCallback((surfaceId: HiermarkSurfaceId) => {
@@ -164,7 +172,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       } catch (error) {
         // Surface the rejection rather than letting it become an unhandled
         // promise rejection; the host owns recovery.
-        onOperationError?.({ type, surfaceId, error });
+        onOperationError({ type, surfaceId, error });
         return false;
       } finally {
         setPendingCounts((prev) => {
@@ -185,12 +193,13 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       fromBlockId: HiermarkBlockId,
       opts?: { insertOrder?: number; afterEdgeId?: string },
     ): Promise<HiermarkSurfaceId | null> => {
+      const { props, behavior } = live.current;
       if (!props.handlers.createSiblingSurface) return null;
       // The behavior flag is enforced at the ACTION layer (not only in
       // rendering), so a gutter affordance, custom slot, or imperative call
       // can't bypass a host that disabled sibling creation.
       if (!behavior.enableSiblingBranchCreation) {
-        onOperationError?.({
+        onOperationError({
           type: "create-sibling",
           surfaceId: fromSurfaceId,
           blocked: true,
@@ -228,18 +237,19 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       });
       return created;
     },
-    [props.handlers, behavior.enableSiblingBranchCreation, onOperationError, withPending, activate],
+    [onOperationError, withPending, activate],
   );
 
   const branchFromBlock = useCallback(
     async (event: HiermarkBranchRequestEvent): Promise<HiermarkSurfaceId | null> => {
+      const { props, behavior } = live.current;
       // A block that already has a branch child presents an "add sibling"
       // affordance — route it to the sibling path (append) when the host
       // supports it, so the two affordances hit the handlers the design
       // intends. addSibling itself enforces enableSiblingBranchCreation.
       if (event.mode === "add-sibling" && props.handlers.createSiblingSurface) {
         if (!behavior.enableSiblingBranchCreation) {
-          onOperationError?.({
+          onOperationError({
             type: "create-sibling",
             surfaceId: event.surfaceId,
             blocked: true,
@@ -276,15 +286,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       });
       return created;
     },
-    [
-      props.handlers,
-      behavior.enableBranchCreation,
-      behavior.enableSiblingBranchCreation,
-      onOperationError,
-      withPending,
-      activate,
-      addSibling,
-    ],
+    [onOperationError, withPending, activate, addSibling],
   );
 
   const reorderSiblings = useCallback(
@@ -293,6 +295,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       fromBlockId: HiermarkBlockId,
       orderedEdgeIds: string[],
     ): Promise<boolean> => {
+      const { props } = live.current;
       if (!props.handlers.reorderBranchSiblings) return false;
       // Strict guard (spec §8.3): only same-anchor siblings may be reordered.
       if (!areSameAnchorSiblings(edgesRef.current, orderedEdgeIds)) return false;
@@ -308,11 +311,12 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         });
       });
     },
-    [props.handlers, withPending],
+    [withPending],
   );
 
   const removeSurface = useCallback(
     async (surfaceId: HiermarkSurfaceId): Promise<boolean> => {
+      const { props, behavior } = live.current;
       if (!props.handlers.deleteSurface) return false;
       const edgesBefore = edgesRef.current;
       const parentSurfaceId = edgesBefore.find((e) => e.toSurfaceId === surfaceId)?.fromSurfaceId;
@@ -338,7 +342,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         behavior.deleteSurfacePolicy === "prevent-if-has-children" &&
         descendantSurfaceIds.length
       ) {
-        onOperationError?.({
+        onOperationError({
           type: "delete-surface",
           surfaceId,
           blocked: true,
@@ -368,14 +372,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         });
       });
     },
-    [
-      props.handlers,
-      behavior.deleteSurfacePolicy,
-      withPending,
-      activate,
-      props.rootSurfaceId,
-      onOperationError,
-    ],
+    [withPending, activate, onOperationError],
   );
 
   const activePath = useMemo(
@@ -394,13 +391,17 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // and the context memo are snapshot-free — stable across snapshot-only
   // updates — and the columns memo re-runs only the BFS + sibling-ordering pass
   // (which is all the snapshot actually drives) when a snapshot changes.
+  //
+  // The active BLOCK is deliberately not an input: no part of the projection
+  // (columns, path states, display modes) depends on it, and including it
+  // rebuilt every surface's item — and so re-rendered the whole canvas — on
+  // each caret move between blocks. It lives on `activePath` only.
   const topologyInput = useMemo(
     () => ({
       rootSurfaceId: props.rootSurfaceId,
       surfaces: props.surfaces,
       branchEdges: props.branchEdges,
       activeSurfaceId,
-      activeBlockId,
       collapsedSurfaceIds,
       layout,
     }),
@@ -409,7 +410,6 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       props.surfaces,
       props.branchEdges,
       activeSurfaceId,
-      activeBlockId,
       collapsedSurfaceIds,
       layout,
     ],

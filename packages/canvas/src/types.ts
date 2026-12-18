@@ -577,7 +577,20 @@ export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> 
   behavior?: Partial<HiermarkCanvasBehaviorConfig>;
   slots?: HiermarkCanvasSlots<SurfaceMeta, EdgeMeta>;
 
+  /** Editor props applied to **every** canvas-mounted editor. */
   editorDefaults?: HiermarkCanvasEditorDefaults;
+  /**
+   * Editor props for **one** surface, layered over `editorDefaults` (a shallow
+   * merge, per prop). Use it for anything that must differ per surface — most
+   * importantly `collaboration`: with several editors mounted at once
+   * (`layout.inactiveColumnMode: "expanded"`) a single `editorDefaults` object
+   * would bind them all to the same `documentName`.
+   *
+   * Called once per surface object and resolver identity (so pass a stable
+   * function — `useCallback` — or every surface re-resolves on each render).
+   * Return `undefined` to add nothing.
+   */
+  editorProps?: (surface: HiermarkSurface<SurfaceMeta>) => HiermarkCanvasEditorDefaults | undefined;
   annotationRegistry?: HiermarkAnnotationRegistry;
   annotationContext?: unknown;
 

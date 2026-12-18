@@ -74,10 +74,17 @@ export function HiermarkConnectorsOverlay<EdgeMeta = unknown>({
   const mode = layout.showConnectors;
   const curvature = layout.connectorCurvature ?? 0.5;
 
-  const shown = useMemo(
-    () => visibleEdges(mode, edges, activePath, hovered),
-    [mode, edges, activePath, hovered],
-  );
+  // The visible edge set, with a STABLE identity while its members are
+  // unchanged: `activePath` is a new object on every caret move between blocks,
+  // and a new array here would re-measure the whole canvas each time.
+  const shownRef = useRef<HiermarkBranchEdge<EdgeMeta>[]>([]);
+  const shown = useMemo(() => {
+    const next = visibleEdges(mode, edges, activePath, hovered);
+    const prev = shownRef.current;
+    if (prev.length === next.length && prev.every((e, i) => e === next[i])) return prev;
+    shownRef.current = next;
+    return next;
+  }, [mode, edges, activePath, hovered]);
 
   const [geom, setGeom] = useState<EdgeGeometry<EdgeMeta>[]>([]);
   const [size, setSize] = useState({ w: 0, h: 0 });
