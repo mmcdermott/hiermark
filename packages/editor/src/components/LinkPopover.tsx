@@ -29,6 +29,24 @@ export interface LinkPopoverProps {
 }
 
 /**
+ * What a typed link target means. A bare `example.com` is a host, not a path
+ * relative to the page the editor happens to be embedded in — stored as typed
+ * it would resolve against the host app's URL. Anything already absolute
+ * (`https:`, `mailto:`, `tel:`, …), protocol-relative, or explicitly relative
+ * (`#frag`, `/path`, `./x`, `../x`, `?q`) is left alone; an email address
+ * becomes `mailto:`; everything else gets `https://`.
+ */
+export function normalizeLinkHref(input: string): string {
+  const href = input.trim();
+  if (!href) return href;
+  if (/^(#|\/|\.\.?\/|\?)/.test(href)) return href;
+  const hostPort = /^[^\s/?#:@]+:\d{1,5}([/?#]|$)/.test(href);
+  if (!hostPort && /^[a-z][a-z0-9+.-]*:/i.test(href)) return href;
+  if (/^[^\s@/?#:]+@[^\s@/?#:]+\.[^\s@/?#:]+$/.test(href)) return `mailto:${href}`;
+  return `https://${href}`;
+}
+
+/**
  * Edit the link over a range: type/Enter applies `setLink`, Remove clears it,
  * Open follows it. Anchored with Floating-UI to the clicked `<a>` (or selection).
  */
@@ -67,7 +85,7 @@ export function LinkPopover({
 
   if (!open) return null;
   const apply = () => {
-    const trimmed = href.trim();
+    const trimmed = normalizeLinkHref(href);
     if (trimmed) onApply(open.from, open.to, trimmed);
     else onRemove(open.from, open.to);
     onClose();

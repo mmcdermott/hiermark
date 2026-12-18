@@ -5,11 +5,15 @@ import { TaskItem } from "@tiptap/extension-task-item";
 import { Placeholder } from "@tiptap/extension-placeholder";
 import { TableKit } from "@tiptap/extension-table";
 import { Image } from "@tiptap/extension-image";
-import { Markdown } from "@tiptap/markdown";
 import { Collaboration } from "@tiptap/extension-collaboration";
 import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 
+import type * as Y from "yjs";
+
+import { HIERMARK_COLLAB_FIELD } from "../collab/seed";
 import { BlockId } from "./block-id";
+import { HiermarkMarkdown } from "./markdown";
+import { HiermarkHtmlBlock, HiermarkHtmlInline } from "./raw-html";
 import { HiermarkCodeBlock } from "./code-block";
 import { HiermarkBlockMath, HiermarkInlineMath, type HiermarkMathClick } from "./math";
 import { ImageUpload, type ImageUploadContext } from "./image-upload";
@@ -126,8 +130,20 @@ export function createHiermarkEditorExtensions(
       ...(isAllowedLinkHref ? { isAllowedLinkHref } : {}),
     }),
     Placeholder.configure({ placeholder }),
-    Markdown,
-    BlockId.configure(blockIdTypes ? { types: blockIdTypes } : {}),
+    // HTML the schema cannot represent, kept verbatim (see HiermarkMarkdown).
+    HiermarkHtmlInline,
+    HiermarkHtmlBlock,
+    HiermarkMarkdown,
+    BlockId.configure({
+      ...(blockIdTypes ? { types: blockIdTypes } : {}),
+      // Never create the first node of a shared document as mount mechanics.
+      ...(collab
+        ? {
+            deferInitialStamp: () =>
+              (collab.ydoc as Y.Doc).getXmlFragment(HIERMARK_COLLAB_FIELD).length === 0,
+          }
+        : {}),
+    }),
   ];
 
   if (imageUpload) {
@@ -148,7 +164,9 @@ export function createHiermarkEditorExtensions(
   }
 
   if (collab) {
-    extensions.push(Collaboration.configure({ document: collab.ydoc as any }));
+    extensions.push(
+      Collaboration.configure({ document: collab.ydoc as any, field: HIERMARK_COLLAB_FIELD }),
+    );
     if (collab.provider?.awareness) {
       extensions.push(
         CollaborationCaret.configure({

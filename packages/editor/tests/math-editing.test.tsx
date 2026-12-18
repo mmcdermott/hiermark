@@ -58,6 +58,20 @@ describe("math input rules (markdown-aligned)", () => {
     expect(md).toContain("$E=mc^2$");
   });
 
+  it.each(["It costs $5 and ", "A $5-", "From $20,000 to ", "Escaped \\$x"])(
+    "does not turn %j + $ into math (two prices, not a formula) (#125)",
+    async (text) => {
+      const { getEditor } = await mount();
+      const editor = getEditor();
+      editor.commands.setContent({
+        type: "doc",
+        content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+      });
+      typeChar(editor, "$");
+      expect(nodeTypes(editor)).not.toContain("inlineMath");
+    },
+  );
+
   it("converts $$…$$ to a block math node (not inline)", async () => {
     const { getEditor } = await mount();
     const editor = getEditor();

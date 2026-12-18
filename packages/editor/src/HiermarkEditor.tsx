@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Editor } from "@tiptap/core";
+import { createDocument, type Editor } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import type { EditorState } from "@tiptap/pm/state";
+import { Selection, type EditorState, type Transaction } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { createPortal } from "react-dom";
 import * as Y from "yjs";
@@ -28,7 +28,13 @@ import { ImagePopover } from "./components/ImagePopover";
 import { BubbleToolbar } from "./components/BubbleToolbar";
 import type { ImageEditTarget, ImageEditorContext } from "./extensions/image-editor";
 import { createHocuspocusCollab, flushAndDestroy } from "./collab/hocuspocus";
-import { BlockFold, blockFoldKey, type BlockFoldContext } from "./extensions/block-fold";
+import { seedSharedDoc } from "./collab/seed";
+import {
+  BlockFold,
+  blockFoldKey,
+  foldedHeadingsHiding,
+  type BlockFoldContext,
+} from "./extensions/block-fold";
 import {
   BlockGutter,
   blockGutterKey,
@@ -41,12 +47,14 @@ import {
   type HiermarkCollabBinding,
 } from "./extensions/createHiermarkEditorExtensions";
 import { uploadHiermarkImages, type ImageUploadContext } from "./extensions/image-upload";
+import { ensureBlockIds } from "./extensions/block-id";
 import { isSafeUri } from "./extensions/sanitize";
-import { stripStableIds } from "./markdown/stable-id";
 import { surfaceSnapshotFromDoc } from "./snapshot/getHiermarkSurfaceSnapshot";
 import { collectBlockIdentities, planBlockIdRestore } from "./snapshot/blockIdentity";
+import { isHiermarkBlockNode } from "./snapshot/blockTreePolicy";
 import { devWarn } from "./devWarn";
 import type {
+  HiermarkChangeOrigin,
   HiermarkAnnotationEdit,
   HiermarkAnnotationHit,
   HiermarkAnnotationSuggestion,
@@ -57,12 +65,16 @@ import type {
   HiermarkCollaborationProvider,
   HiermarkCollaborationStatus,
   HiermarkCollaborationUser,
+  HiermarkEditorContent,
   HiermarkEditorHandle,
   HiermarkEditorMode,
   HiermarkEditorProps,
   HiermarkEditorSavePayload,
   HiermarkSurfaceSnapshot,
 } from "./types";
+
+declare const __HIERMARK_PKG_VERSION__: string;
+const HIERMARK_PKG_VERSION: string = __HIERMARK_PKG_VERSION__;
 
 function findBlockPos(doc: Editor["state"]["doc"], blockId: HiermarkBlockId): number | null {
   let found: number | null = null;
@@ -97,6 +109,49 @@ function applyBlockAttrs(
   return true;
 }
 
+/**
+ * Replace the whole document with `content`, keeping block ids: unchanged,
+ * reordered and edited-in-place blocks keep theirs (see
+ * {@link planBlockIdRestore}), so branch edges and annotations anchored on them
+ * survive a host rewrite, a revision swap or a source-mode edit. The new
+ * document is built first and its ids restored inside the SAME transaction
+ * that inserts it — hosts see one change carrying the final ids, never an
+ * intermediate document of fresh ones.
+ */
+function replaceContentKeepingIds(
+  editor: Editor,
+  content: HiermarkEditorContent,
+  opts: { emitUpdate: boolean },
+): void {
+  const json =
+    content.kind === "markdown" && editor.markdown
+      ? editor.markdown.parse(content.markdown)
+      : content.kind === "markdown"
+        ? content.markdown
+        : (content.json as object);
+  const next = createDocument(json, editor.schema);
+  const oldIdentities = collectBlockIdentities(editor.state.doc);
+  const tr = editor.state.tr;
+  tr.replaceWith(0, tr.doc.content.size, next.content);
+  for (const { pos, id } of planBlockIdRestore(oldIdentities, tr.doc, { includeUnstamped: true })) {
+    tr.setNodeAttribute(pos, "dataBlockId", id);
+  }
+  tr.setMeta("preventUpdate", !opts.emitUpdate);
+  editor.view.dispatch(tr);
+}
+
+/**
+ * Whose change a transaction is. The Yjs binding tags what it applies from the
+ * shared document with `isChangeOrigin`; this client's own collaborative undo /
+ * redo arrives the same way but is the local user's doing.
+ */
+function changeOriginOf(transaction: Transaction): HiermarkChangeOrigin {
+  const meta = transaction.getMeta("y-sync$") as
+    | { isChangeOrigin?: boolean; isUndoRedoOperation?: boolean }
+    | undefined;
+  return meta?.isChangeOrigin && !meta.isUndoRedoOperation ? "remote" : "local";
+}
+
 /** A readable, distinct caret color when the host doesn't supply one. */
 const CARET_COLORS = [
   "#6f5cff",
@@ -112,13 +167,38 @@ function randomCaretColor(): string {
   return CARET_COLORS[Math.floor(Math.random() * CARET_COLORS.length)]!;
 }
 
+/**
+ * The block the caret is in, as the snapshot names it. A paragraph inside a
+ * list item / quote / table cell carries its own `dataBlockId` but is not a
+ * Hiermark block (it is its container's text), so the walk skips to the first
+ * ancestor the snapshot reports — otherwise hosts get an id no snapshot holds.
+ */
 function activeBlockIdAt(state: EditorState): HiermarkBlockId | null {
   const $head = state.selection.$head;
   for (let d = $head.depth; d > 0; d--) {
-    const id = $head.node(d).attrs?.dataBlockId as string | null;
+    const node = $head.node(d);
+    if (!isHiermarkBlockNode(node, $head.node(d - 1))) continue;
+    const id = node.attrs?.dataBlockId as string | null;
     if (id) return id;
   }
   return null;
+}
+
+/**
+ * Focus the editor with the caret in the first text position inside the block
+ * at `pos`. `pos + 1` itself is a text position only for a textblock; in a
+ * list item, quote or table it sits between nodes, where typing would insert
+ * a new paragraph (or table row) ahead of the block's own text.
+ */
+function focusInsideBlock(editor: Editor, pos: number): void {
+  editor
+    .chain()
+    .focus()
+    .command(({ tr }) => {
+      tr.setSelection(Selection.near(tr.doc.resolve(pos + 1), 1));
+      return true;
+    })
+    .run();
 }
 
 /**
@@ -128,17 +208,52 @@ function activeBlockIdAt(state: EditorState): HiermarkBlockId | null {
 function HiermarkEditorInner<AnnotationData = unknown>(
   props: HiermarkEditorProps<AnnotationData> & {
     collab?: HiermarkCollabBinding;
+    /** Collab only: this client may seed a never-opened document from `value`. */
     seedAllowed?: boolean;
+    /** Collab only: the document name, part of the seed's identity. */
+    seedDocumentName?: string;
+    /** Shown above the content (the gate's "not connected, read-only" note). */
+    notice?: string;
   },
 ) {
   const collab = props.collab;
   const seededRef = useRef(false);
+  // False until the editor has been handed to the host. Everything before
+  // that — the first render of a shared document, its seed, the block-id
+  // stamp — is mount mechanics, not a change the host should hear about.
+  const readyRef = useRef(false);
 
   // View-only fold state, seeded from collapsedBlockIds (spec §2.4, §8 fold).
   const [foldedSet, setFoldedSet] = useState<Set<HiermarkBlockId>>(
     () => new Set(props.collapsedBlockIds ?? []),
   );
   const foldRef = useRef<BlockFoldContext | null>(null);
+  // `collapsedBlockIds` stays live after mount: when its CONTENT changes the
+  // fold state follows it. A fresh iterable holding the same ids is not a
+  // change, so it never undoes a toggle the user made in between.
+  const collapsedKey = props.collapsedBlockIds
+    ? [...props.collapsedBlockIds].sort().join("\u0000")
+    : "";
+  const lastCollapsedKey = useRef(collapsedKey);
+  useEffect(() => {
+    if (collapsedKey === lastCollapsedKey.current) return;
+    lastCollapsedKey.current = collapsedKey;
+    setFoldedSet(new Set(collapsedKey ? collapsedKey.split("\u0000") : []));
+  }, [collapsedKey]);
+  // Open any folded section the caret has entered (Enter at the end of a
+  // folded heading, arrowing down into it, a programmatic focus): hidden
+  // content cannot show a caret, so the user would be typing blind.
+  const revealSelection = useCallback((state: EditorState) => {
+    const folded = foldRef.current?.folded;
+    if (!folded?.size) return;
+    const hiding = foldedHeadingsHiding(state.doc, folded, state.selection.head);
+    if (!hiding.length) return;
+    setFoldedSet((prev) => {
+      const next = new Set(prev);
+      for (const id of hiding) next.delete(id);
+      return next;
+    });
+  }, []);
   // The annotation popover currently open (Floating UI).
   const [openAnnotation, setOpenAnnotation] = useState<OpenAnnotation | null>(null);
   // The math node being edited (click-to-edit LaTeX popover).
@@ -368,10 +483,11 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       // The initial block-id stamp is mount mechanics, not a user edit: hosts
       // (e.g. the canvas autosave) must not see a change event for it. The
       // snapshot below still refreshes, so id consumers stay correct.
-      if (transaction.getMeta("hiermarkInitialBlockIdStamp") !== true) {
+      if (readyRef.current && transaction.getMeta("hiermarkInitialBlockIdStamp") !== true) {
         onChange?.({
           surfaceId,
           content: { kind: "tiptap-json", json: editor.getJSON() },
+          origin: changeOriginOf(transaction),
         });
       }
       // Debounce the host snapshot emission: it drives only the canvas's column
@@ -382,6 +498,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       snapshotTimerRef.current = setTimeout(() => onSnapshotChange?.(snapshotOf(editor)), 300);
     },
     onSelectionUpdate({ editor }) {
+      revealSelection(editor.state);
       const id = activeBlockIdAt(editor.state);
       if (id !== lastActiveBlock.current) {
         lastActiveBlock.current = id;
@@ -500,21 +617,13 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     (opts?: { emitUpdate?: boolean }) => {
       if (!editor) return;
       if (sourceTextRef.current === sourceEnteredRef.current) return;
-      // Capture the pre-edit block identities, re-parse the markdown (which
-      // re-stamps fresh ids), then restore ids onto the matching blocks so
+      // Re-parse the markdown and restore ids onto the matching blocks, so
       // branch edges / annotations keyed on them survive the round-trip.
-      const oldIdentities = collectBlockIdentities(editor.state.doc);
-      editor.commands.setContent(sourceTextRef.current, {
-        emitUpdate: opts?.emitUpdate ?? false,
-        contentType: "markdown",
-      } as Parameters<typeof editor.commands.setContent>[1]);
-      const plan = planBlockIdRestore(oldIdentities, editor.state.doc);
-      if (plan.length) {
-        const tr = editor.state.tr;
-        for (const { pos, id } of plan) tr.setNodeAttribute(pos, "dataBlockId", id);
-        tr.setMeta("addToHistory", false);
-        editor.view.dispatch(tr);
-      }
+      replaceContentKeepingIds(
+        editor,
+        { kind: "markdown", markdown: sourceTextRef.current },
+        { emitUpdate: opts?.emitUpdate ?? false },
+      );
       // The editor now equals the source text: a later setMode("rich") must
       // not re-parse (and re-stamp ids) a second time.
       sourceEnteredRef.current = sourceTextRef.current;
@@ -736,19 +845,66 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       : null;
   }, [props.annotations, props.annotationContext, onSuggestKeyDown, setSuggestHighlight]);
 
+  // Collaboration seed (spec §5.14). The gate mounts this editor only after a
+  // real sync, so the shared document's state is the server's. Runs BEFORE the
+  // handle is published, so the host's first snapshot already has the content.
+  useEffect(() => {
+    // One-time bootstrap: a re-render while the doc is empty must never
+    // resurrect content the user just deleted.
+    if (seededRef.current || !editor || !collab) return;
+    seededRef.current = true;
+    if (!props.seedAllowed) return;
+    if (value.kind !== "markdown") {
+      // json seeding into a Y.Doc is unsupported — the doc just stays empty.
+      devWarn(
+        "collab-json-seed",
+        "collaboration seeds from markdown only; a `tiptap-json` value won't seed the shared doc.",
+      );
+      return;
+    }
+    seedSharedDoc(editor, collab.ydoc as Y.Doc, value.markdown, {
+      documentName: props.seedDocumentName ?? "",
+      version: HIERMARK_PKG_VERSION,
+    });
+  }, [editor, collab, props.seedAllowed, props.seedDocumentName, value]);
+
+  // Mirror the source textarea onto the editor after its document was replaced
+  // from outside (revision swap, handle.setContent) — otherwise the stale text
+  // would silently overwrite the replacement on the next keystroke / commit.
+  const resyncSource = useCallback(() => {
+    if (!editor || modeRef.current !== "source") return;
+    const md = editor.getMarkdown();
+    sourceEnteredRef.current = md;
+    sourceTextRef.current = md;
+    setSourceText(md);
+  }, [editor]);
+
+  // The handle is built once per editor and reads everything that can change
+  // (surface id, title, callbacks) through this ref — a new `title` must not
+  // republish it.
+  const liveRef = useRef({ surfaceId, snapshotOf, buildSavePayload, commitSourceText });
+  liveRef.current = { surfaceId, snapshotOf, buildSavePayload, commitSourceText };
+
   // Build and publish the imperative handle once the editor exists.
   useEffect(() => {
-    if (!editor || !onReadyRef.current) return;
+    if (!editor) return;
+    // Tiptap emits `create` (where the block-id extension stamps) a tick after
+    // mount; stamp now so the first snapshot a host takes has the real ids.
+    ensureBlockIds(editor);
+    readyRef.current = true;
+    if (!onReadyRef.current) return;
+    const live = () => liveRef.current;
+    const commitSource = () => {
+      if (modeRef.current === "source") live().commitSourceText();
+    };
     const handle: HiermarkEditorHandle = {
-      surfaceId,
+      get surfaceId() {
+        return live().surfaceId;
+      },
       focusBlock(blockId, opts) {
         const pos = findBlockPos(editor.state.doc, blockId);
         if (pos == null) return;
-        editor
-          .chain()
-          .focus()
-          .setTextSelection(pos + 1)
-          .run();
+        focusInsideBlock(editor, pos);
         if (opts?.scroll) this.scrollBlockIntoView(blockId);
       },
       scrollBlockIntoView(blockId, opts) {
@@ -764,28 +920,24 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       // is committed (id-preserving) into the editor first, so the text the
       // user sees is the text that reads/saves — never a stale document.
       getSnapshot: () => {
-        if (modeRef.current === "source") commitSourceText();
-        return snapshotOf(editor);
+        commitSource();
+        return live().snapshotOf(editor);
       },
       getMarkdown: () => {
-        if (modeRef.current === "source") commitSourceText();
+        commitSource();
         return editor.getMarkdown();
       },
       getJSON: () => {
-        if (modeRef.current === "source") commitSourceText();
+        commitSource();
         return editor.getJSON();
       },
       save: async () => {
-        if (modeRef.current === "source") commitSourceText();
-        return buildSavePayload(editor);
+        commitSource();
+        return live().buildSavePayload(editor);
       },
       setContent(content, opts) {
-        const emitUpdate = opts?.emitUpdate ?? true;
-        if (content.kind === "markdown") {
-          editor.commands.setContent(content.markdown, { contentType: "markdown", emitUpdate });
-        } else {
-          editor.commands.setContent(content.json as object, { emitUpdate });
-        }
+        replaceContentKeepingIds(editor, content, { emitUpdate: opts?.emitUpdate ?? true });
+        resyncSource();
       },
       uploadImages: (files) => uploadHiermarkImages(editor.view, imageUploadRef.current, files),
       getMode: () => modeRef.current,
@@ -807,36 +959,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       getUnsafeTiptapEditor: () => editor,
     };
     onReadyRef.current(handle);
-  }, [editor, surfaceId, snapshotOf, buildSavePayload, commitSourceText]);
-
-  // Collaboration seed-if-empty (spec §5.14): the gate mounts this only after
-  // the provider has synced, so `editor.isEmpty` reflects the server's state. We
-  // seed the initial markdown only when the synced doc is empty, and never emit
-  // an update (which would trigger a save of content we just loaded).
-  useEffect(() => {
-    // A ref guard makes this a true one-time bootstrap regardless of how often
-    // the (freshly-constructed) `collab` object changes identity across renders
-    // — otherwise a re-render while the doc is empty would *resurrect* content
-    // the user just deleted. Seed only after a *real* sync (`seedAllowed`), never
-    // on the timeout fallback, so late-arriving server state can't duplicate it.
-    if (seededRef.current || !editor || !collab || !props.seedAllowed) return;
-    if (value.kind !== "markdown") {
-      // json seeding into a Y.Doc is unsupported — the doc just stays empty.
-      devWarn(
-        "collab-json-seed",
-        "collaboration seeds from markdown only; a `tiptap-json` value won't seed the shared doc.",
-      );
-      return;
-    }
-    seededRef.current = true;
-    if (editor.isEmpty) {
-      editor.commands.setContent(stripStableIds(value.markdown).trim(), {
-        emitUpdate: false,
-        // contentType is added by @tiptap/markdown's SetContentOptions augmentation
-        contentType: "markdown",
-      } as Parameters<typeof editor.commands.setContent>[1]);
-    }
-  }, [editor, collab, props.seedAllowed, value]);
+  }, [editor, resyncSource]);
 
   // Reflect editable changes.
   useEffect(() => {
@@ -854,11 +977,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     if (!editor || typeof target !== "string" || target === "start" || target === "end") return;
     const pos = findBlockPos(editor.state.doc, target);
     if (pos == null) return;
-    editor
-      .chain()
-      .focus()
-      .setTextSelection(pos + 1)
-      .run();
+    focusInsideBlock(editor, pos);
   }, [editor]);
 
   // Declarative revision swap: when `revision` changes after mount, re-apply
@@ -869,32 +988,9 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     if (!editor || collab) return;
     if (props.revision === lastRevisionRef.current) return;
     lastRevisionRef.current = props.revision;
-    const oldIdentities = collectBlockIdentities(editor.state.doc);
-    if (value.kind === "markdown") {
-      editor.commands.setContent(value.markdown, {
-        emitUpdate: true,
-        contentType: "markdown",
-      } as Parameters<typeof editor.commands.setContent>[1]);
-    } else {
-      editor.commands.setContent(value.json as object, { emitUpdate: true });
-    }
-    const plan = planBlockIdRestore(oldIdentities, editor.state.doc);
-    if (plan.length) {
-      const tr = editor.state.tr;
-      for (const { pos, id } of plan) tr.setNodeAttribute(pos, "dataBlockId", id);
-      tr.setMeta("addToHistory", false);
-      editor.view.dispatch(tr);
-    }
-    // If the user is looking at the source textarea, resync it to the new
-    // revision — otherwise the stale text would silently overwrite the swap on
-    // the next save/commit.
-    if (modeRef.current === "source") {
-      const md = editor.getMarkdown();
-      sourceEnteredRef.current = md;
-      sourceTextRef.current = md;
-      setSourceText(md);
-    }
-  }, [editor, collab, props.revision, value]);
+    replaceContentKeepingIds(editor, value, { emitUpdate: true });
+    resyncSource();
+  }, [editor, collab, props.revision, value, resyncSource]);
 
   const openType =
     openAnnotation && props.annotations
@@ -912,6 +1008,11 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       data-surface-id={surfaceId}
       data-mode={editorMode}
     >
+      {props.notice ? (
+        <div className="hiermark-collab-notice" role="status">
+          {props.notice}
+        </div>
+      ) : null}
       {/* Keep EditorContent mounted (the ProseMirror view must persist) but hide
           it while the raw-markdown textarea is shown. */}
       <div hidden={inSource}>
@@ -933,6 +1034,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
             onChange?.({
               surfaceId,
               content: { kind: "markdown", markdown: e.target.value },
+              origin: "local",
             });
           }}
         />
@@ -1004,10 +1106,12 @@ function HiermarkEditorInner<AnnotationData = unknown>(
 
 /**
  * Collaboration gate (spec §5.14): owns the Y.Doc, opens the transport via the
- * runtime, and **delays mounting the editor until the provider has synced** — so
- * ProseMirror never binds to the Y.Doc before the server's state arrives (which
- * would merge an empty default paragraph into the real content). Flushes and
- * destroys the provider on unmount.
+ * runtime, and **mounts the bound editor only after the provider has really
+ * synced** — so ProseMirror never binds to (or writes into) the Y.Doc before
+ * the server's state arrives. Until then it shows the loading state, or, once
+ * `initialSyncTimeoutMs` has passed, `value` read-only. Reports the session's
+ * status for as long as it is mounted. Flushes and destroys the provider on
+ * unmount.
  */
 function CollabHiermarkEditor<AnnotationData = unknown>(
   props: HiermarkEditorProps<AnnotationData>,
@@ -1024,37 +1128,123 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
     ownsDocRef.current = true;
     return new Y.Doc();
   });
-  // Flipped on real unmount (not a reconnect) so the connect effect's async
-  // flush chain can destroy our own doc only after the provider has torn down.
+  // True only between a real unmount and the end of time, so the connect
+  // effect's async flush chain destroys our own doc after the provider has
+  // torn down — and never on a mere reconnect. Reset on (re)mount: React
+  // StrictMode runs this cleanup once before the component is really live, and
+  // a ref left `true` made every later reconnect destroy the document in use.
   const unmountedRef = useRef(false);
-  useEffect(() => () => void (unmountedRef.current = true), []);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => void (unmountedRef.current = true);
+  }, []);
+  // Latest config via a ref so the connect effect doesn't churn on callbacks,
+  // and so a token passed on a later render is the one a reconnect presents.
+  const cbRef = useRef(config);
+  cbRef.current = config;
   const runtime = useMemo(
-    () => config.runtime ?? createHocuspocusCollab(config, ydoc),
+    () =>
+      config.runtime ??
+      createHocuspocusCollab(
+        {
+          ...config,
+          ...(config.token === undefined
+            ? {}
+            : {
+                token: async () => {
+                  const token = cbRef.current.token;
+                  return (typeof token === "function" ? await token() : token) ?? "";
+                },
+              }),
+        },
+        ydoc,
+      ),
     // Build the runtime once for this doc/config.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ydoc],
   );
 
   const [provider, setProvider] = useState<HiermarkCollaborationProvider | null>(null);
-  // `synced` is a *real* sync (safe to seed); `timedOut` only unblocks mounting.
+  // `synced` is a *real* sync: only then is the bound editor mounted.
+  // `timedOut` swaps the loading state for a read-only view of `value`.
   const [synced, setSynced] = useState(false);
   const [timedOut, setTimedOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Bump to force a manual reconnect (the Retry affordance).
   const [retryToken, setRetryToken] = useState(0);
-  // Latest config callbacks via a ref so the connect effect doesn't churn on them.
-  const cbRef = useRef(config);
-  cbRef.current = config;
 
   useEffect(() => {
     let cancelled = false;
     let created: HiermarkCollaborationProvider | null = null;
-    let onSynced: (() => void) | null = null;
-    let onUnsynced: ((e: { number: number }) => void) | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const setStatus = (s: HiermarkCollaborationStatus) => cbRef.current.onStatusChange?.(s);
+    let subscriptions: [string, (...args: any[]) => void][] = [];
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let syncTimer: ReturnType<typeof setTimeout> | undefined;
+    let everSynced = false;
+    let lastStatus: HiermarkCollaborationStatus | null = null;
+    const setStatus = (s: HiermarkCollaborationStatus) => {
+      if (cancelled || s === lastStatus) return;
+      lastStatus = s;
+      cbRef.current.onStatusChange?.(s);
+    };
     const BACKOFF = [1000, 2000, 4000];
     const maxRetries = config.maxRetries ?? 3;
+
+    const unsubscribe = () => {
+      if (created) for (const [event, handler] of subscriptions) created.off(event, handler);
+      subscriptions = [];
+    };
+
+    const markSynced = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      everSynced = true;
+      setSynced(true);
+      setTimedOut(false);
+      setStatus("synced");
+    };
+
+    /** Follow the provider for the rest of the session. */
+    const watch = (p: HiermarkCollaborationProvider) => {
+      const on = (event: string, handler: (...args: any[]) => void) => {
+        p.on(event, handler);
+        subscriptions.push([event, handler]);
+      };
+      on("unsyncedChanges", (e?: { number?: number }) => {
+        if (!cancelled && typeof e?.number === "number") {
+          cbRef.current.onUnsyncedChangesChange?.(e.number);
+        }
+      });
+      on("synced", (e?: { state?: boolean }) => {
+        // `{ state: false }` is the transport noting it lost sync (a drop);
+        // the `status` event reports that transition.
+        if (!cancelled && e?.state !== false) markSynced();
+      });
+      on("status", (e?: { status?: string }) => {
+        if (cancelled) return;
+        if (e?.status === "disconnected") setStatus("disconnected");
+        else if (e?.status === "connecting") setStatus("connecting");
+        else if (e?.status === "connected") setStatus(p.synced ? "synced" : "connected");
+      });
+      on("authenticationFailed", (e?: { reason?: string }) => {
+        if (cancelled) return;
+        const failure = new Error(
+          `collaboration authentication failed${e?.reason ? `: ${e.reason}` : ""}`,
+        );
+        setStatus("unauthorized");
+        cbRef.current.onError?.(failure);
+        // Never synced: there is nothing to show and nothing to keep alive
+        // behind the error panel. Stop the provider; Retry opens a new one
+        // (with a freshly resolved token). After a sync the editor stays up and
+        // the transport keeps trying.
+        if (!everSynced) {
+          if (syncTimer) clearTimeout(syncTimer);
+          unsubscribe();
+          p.destroy();
+          created = null;
+          setProvider(null);
+          setError(failure.message);
+        }
+      });
+    };
 
     const attempt = async (n: number): Promise<void> => {
       if (cancelled) return;
@@ -1065,54 +1255,47 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
         created = p;
         setProvider(p);
         setStatus("connected");
-        onUnsynced = ({ number }) => {
-          if (!cancelled) cbRef.current.onUnsyncedChangesChange?.(number);
-        };
-        p.on("unsyncedChanges", onUnsynced);
-        const markSynced = () => {
-          setSynced(true);
-          setStatus("synced");
-          if (timer) clearTimeout(timer);
-        };
+        watch(p);
+        if (typeof p.unsyncedChanges === "number") {
+          cbRef.current.onUnsyncedChangesChange?.(p.unsyncedChanges);
+        }
         if (p.synced) markSynced();
-        else {
-          onSynced = () => {
-            if (!cancelled) markSynced();
-          };
-          p.on("synced", onSynced);
-        }
-        // On timeout, unblock mounting but do NOT mark synced — seeding stays
-        // gated on a real sync so late server state can't be duplicated. Never
-        // scheduled for an already-synced provider (markSynced above ran before
-        // this line, so its clearTimeout saw nothing to clear — scheduling here
-        // would deliver a spurious "timedout" AFTER "synced").
-        if (config.initialSyncTimeoutMs && !p.synced) {
-          timer = setTimeout(() => {
-            if (cancelled) return;
-            setTimedOut(true);
-            setStatus("timedout");
-          }, config.initialSyncTimeoutMs);
-        }
       } catch (err) {
         if (cancelled) return;
         const e = err instanceof Error ? err : new Error("collaboration failed");
         if (n < maxRetries) {
           cbRef.current.onRetry?.(n + 1);
-          timer = setTimeout(() => void attempt(n + 1), BACKOFF[Math.min(n, BACKOFF.length - 1)]);
+          retryTimer = setTimeout(
+            () => void attempt(n + 1),
+            BACKOFF[Math.min(n, BACKOFF.length - 1)],
+          );
         } else {
+          if (syncTimer) clearTimeout(syncTimer);
           setError(e.message);
           setStatus("error");
           cbRef.current.onError?.(e);
         }
       }
     };
+
+    // The timeout covers the whole road to the first sync — connecting
+    // included, so a server that accepts the socket and then says nothing
+    // cannot hold the loading state forever. It only swaps what is shown;
+    // seeding and binding stay gated on a real sync.
+    if (config.initialSyncTimeoutMs) {
+      syncTimer = setTimeout(() => {
+        if (cancelled || everSynced) return;
+        setTimedOut(true);
+        setStatus("timedout");
+      }, config.initialSyncTimeoutMs);
+    }
     void attempt(0);
 
     return () => {
+      unsubscribe();
       cancelled = true;
-      if (timer) clearTimeout(timer);
-      if (created && onSynced) created.off("synced", onSynced);
-      if (created && onUnsynced) created.off("unsyncedChanges", onUnsynced);
+      if (retryTimer) clearTimeout(retryTimer);
+      if (syncTimer) clearTimeout(syncTimer);
       setProvider(null);
       setSynced(false);
       setTimedOut(false);
@@ -1166,17 +1349,55 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
       </div>
     );
   }
-  if (!collab || (!synced && !timedOut)) {
-    const LoadingState = props.slots?.LoadingState;
-    return LoadingState ? (
-      <LoadingState surfaceId={props.surfaceId} />
-    ) : (
-      <div className="hiermark-editor hiermark-editor-loading" data-surface-id={props.surfaceId}>
-        Connecting…
-      </div>
+  if (collab && synced) {
+    return (
+      <HiermarkEditorInner
+        key="live"
+        {...props}
+        collab={collab}
+        seedAllowed={config.seed !== false}
+        seedDocumentName={config.documentName}
+      />
     );
   }
-  return <HiermarkEditorInner {...props} collab={collab} seedAllowed={synced} />;
+  if (timedOut) {
+    // No sync yet: show what the host last had, read-only and UNBOUND. A blank
+    // editable editor here invited typing into a document that then looked
+    // almost empty to the host's save, and bound to the Y.Doc it wrote its
+    // placeholder paragraph into the shared document. This view never touches
+    // the Y.Doc and reports nothing to the host (no handle, no change events);
+    // the bound editor replaces it the moment the sync arrives.
+    return (
+      <HiermarkEditorInner<AnnotationData>
+        key="unsynced"
+        surfaceId={props.surfaceId}
+        value={props.value}
+        editable={false}
+        branchPolicy="off"
+        bubbleMenu={false}
+        className={[props.className, "hiermark-editor-unsynced"].filter(Boolean).join(" ")}
+        notice="Not connected yet — showing the last saved version, read-only."
+        {...(props.rootBlockId !== undefined ? { rootBlockId: props.rootBlockId } : {})}
+        {...(props.title !== undefined ? { title: props.title } : {})}
+        {...(props.ariaLabel !== undefined ? { ariaLabel: props.ariaLabel } : {})}
+        {...(props.annotations ? { annotations: props.annotations } : {})}
+        {...(props.annotationContext !== undefined
+          ? { annotationContext: props.annotationContext }
+          : {})}
+        {...(props.isAllowedImageSrc ? { isAllowedImageSrc: props.isAllowedImageSrc } : {})}
+        {...(props.isAllowedLinkHref ? { isAllowedLinkHref: props.isAllowedLinkHref } : {})}
+        {...(props.slots ? { slots: props.slots } : {})}
+      />
+    );
+  }
+  const LoadingState = props.slots?.LoadingState;
+  return LoadingState ? (
+    <LoadingState surfaceId={props.surfaceId} />
+  ) : (
+    <div className="hiermark-editor hiermark-editor-loading" data-surface-id={props.surfaceId}>
+      Connecting…
+    </div>
+  );
 }
 
 /**

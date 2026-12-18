@@ -37,6 +37,17 @@ function prettyLang(lang: string): string {
  * the wrapper so the canvas connectors and CSS still resolve the block.
  */
 export const HiermarkCodeBlock = CodeBlockLowlight.extend({
+  // The stock renderer always fences with three backticks, so a block whose
+  // text contains a ``` line (a markdown example) closed early and split apart
+  // on the next load. Fence with one more backtick than the longest run inside.
+  renderMarkdown: (node, h) => {
+    const language = (node.attrs?.language as string | null) || "";
+    const body = node.content ? h.renderChildren(node.content) : "";
+    const longest = Math.max(0, ...(body.match(/`+/g) ?? []).map((run) => run.length));
+    const fence = "`".repeat(Math.max(3, longest + 1));
+    return `${fence}${language}\n${body}\n${fence}`;
+  },
+
   addNodeView() {
     // Derive the picker from the *configured* lowlight instance, so a host that
     // registers extra grammars (e.g. `createLowlight(all)`) gets them in the menu.

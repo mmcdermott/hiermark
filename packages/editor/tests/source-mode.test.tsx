@@ -176,6 +176,7 @@ describe("source mode (edit as table or markdown)", () => {
     expect(onChange.mock.calls[0]![0]).toEqual({
       surfaceId: "s1",
       content: { kind: "markdown", markdown: "Hello, edited.\n" },
+      origin: "local",
     });
   });
 

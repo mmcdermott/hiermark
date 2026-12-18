@@ -14,6 +14,7 @@ import type {
   HiermarkBranchPolicy,
   HiermarkSurfaceSnapshot,
 } from "../types";
+import { emptinessChanged, inlineEditTouches } from "./inline-edit";
 
 /** One block's gutter overlay; React renders the branch button + child chips into `container`. */
 export interface GutterEntry {
@@ -176,10 +177,21 @@ export const BlockGutter = Extension.create<BlockGutterOptions>({
         state: {
           init: (_config, state) => build(state.doc, getContext, containers),
           apply(tr, value, _oldState, newState) {
-            if (tr.docChanged || tr.getMeta(blockGutterKey)) {
-              return build(newState.doc, getContext, containers);
-            }
-            return value;
+            if (tr.getMeta(blockGutterKey)) return build(newState.doc, getContext, containers);
+            if (!tr.docChanged) return value;
+            const touches = inlineEditTouches(tr);
+            if (!touches) return build(newState.doc, getContext, containers);
+            // An inline edit leaves the block set, order and ids alone, so
+            // every decoration only moves. Branch modes (and with them the
+            // document-level affordance) can still change — for the built-in
+            // policies only when a block becomes empty or stops being empty;
+            // a host policy FUNCTION may read the text. Both rebuild in full.
+            const ctx = getContext();
+            const modesMayChange =
+              typeof ctx?.branchPolicy === "function" ||
+              touches.some((t) => emptinessChanged(t.before, newState.doc.resolve(t.pos).parent));
+            if (modesMayChange) return build(newState.doc, getContext, containers);
+            return { decoSet: value.decoSet.map(tr.mapping, tr.doc), entries: value.entries };
           },
         },
         props: {

@@ -1,20 +1,54 @@
-import { Extension } from "@tiptap/core";
+import { Extension, type Editor } from "@tiptap/core";
 import type { Fragment, Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 
 import { generateBlockId } from "../id";
-import { DEFAULT_HIERMARK_BLOCK_TYPES } from "../snapshot/blockTreePolicy";
+import {
+  DEFAULT_HIERMARK_BLOCK_TYPES,
+  isHiermarkBlockNode,
+  TEXT_AND_RECURSE_TYPES,
+} from "../snapshot/blockTreePolicy";
 
 export interface BlockIdOptions {
   /** Node types that receive a stable `dataBlockId`. Defaults to the Hiermark block types. */
   types: string[];
   /** Id generator; defaults to `blk_<nanoid>`. */
   generate: () => string;
+  /**
+   * Return true to hold back the mount-time stamp. Set under collaboration
+   * while the shared document is still empty: stamping the editor's
+   * placeholder paragraph would *create* that paragraph in the shared document
+   * — a blank line per client that opened it, ahead of whatever content then
+   * arrives. The stamp runs with the first local edit instead.
+   */
+  deferInitialStamp?: () => boolean;
+}
+
+interface BlockIdStorage {
+  /** A deferred mount-time stamp is owed; the next local edit pays it. */
+  pendingStamp: boolean;
+}
+
+/** Whether a transaction came in through the Yjs binding from somewhere else. */
+function isRemoteTransaction(tr: Transaction): boolean {
+  const meta = tr.getMeta("y-sync$") as { isChangeOrigin?: boolean } | undefined;
+  return !!meta?.isChangeOrigin;
 }
 
 interface IdOccurrence {
   pos: number;
   node: PMNode;
+  /** Whether the snapshot reports this node as a block (see `isHiermarkBlockNode`). */
+  isBlock: boolean;
+}
+
+interface OldHolder {
+  pos: number;
+  text: string;
+  type: string;
+  isBlock: boolean;
+  /** For a list item / quote: the id on its first paragraph (its text carrier). */
+  firstChildId: string | null;
 }
 
 /**
@@ -32,6 +66,17 @@ interface IdOccurrence {
  *     id merely by appearing first in document order;
  *  3. otherwise the first occurrence (initial stamp / both-new case).
  *
+ * A block that merely changes KIND keeps its id. Typing `## `, `- `, `> ` or a
+ * code fence at the start of a paragraph (and the matching toggle commands)
+ * rebuilds or wraps the node, which drops or buries the attribute:
+ *
+ *  - retype (heading, code block): the id vanishes and an id-less block sits
+ *    at the same position — it takes the id back;
+ *  - wrap (list / task item, quote): the paragraph keeps the id but is now its
+ *    new container's text, not a block — the container takes the id;
+ *  - unwrap (lift out of a list / quote): the container's id vanishes and its
+ *    paragraph becomes a block — the paragraph takes the container's id.
+ *
  * Returns whether `tr` was modified. Shared by the initial pass (no `old`) and
  * every subsequent transaction so the invariant — every block has a unique,
  * stable id — holds.
@@ -45,29 +90,38 @@ function assignBlockIds(
 ): boolean {
   const byId = new Map<string, IdOccurrence[]>();
   const missing: IdOccurrence[] = [];
-  doc.descendants((node, pos) => {
+  doc.descendants((node, pos, parent) => {
     if (!types.has(node.type.name)) return;
     const id = node.attrs.dataBlockId as string | null;
+    const occ = { pos, node, isBlock: isHiermarkBlockNode(node, parent) };
     if (!id) {
-      missing.push({ pos, node });
+      missing.push(occ);
     } else {
       const list = byId.get(id);
-      if (list) list.push({ pos, node });
-      else byId.set(id, [{ pos, node }]);
+      if (list) list.push(occ);
+      else byId.set(id, [occ]);
     }
   });
 
   // Old holders, built lazily — only a transaction that actually produced a
   // duplicate or a candidate id swap pays for the old-doc walk.
-  let oldByIdCache: Map<string, { pos: number; text: string }> | undefined;
-  const getOldById = (): Map<string, { pos: number; text: string }> | undefined => {
+  let oldByIdCache: Map<string, OldHolder> | undefined;
+  const getOldById = (): Map<string, OldHolder> | undefined => {
     if (!old) return undefined;
     if (!oldByIdCache) {
-      const map = new Map<string, { pos: number; text: string }>();
-      old.doc.descendants((node, pos) => {
+      const map = new Map<string, OldHolder>();
+      old.doc.descendants((node, pos, parent) => {
         if (!types.has(node.type.name)) return;
         const oid = node.attrs.dataBlockId as string | null;
-        if (oid && !map.has(oid)) map.set(oid, { pos, text: node.textContent });
+        if (oid && !map.has(oid)) {
+          map.set(oid, {
+            pos,
+            text: node.textContent,
+            type: node.type.name,
+            isBlock: isHiermarkBlockNode(node, parent),
+            firstChildId: (node.firstChild?.attrs?.dataBlockId as string | null) ?? null,
+          });
+        }
       });
       oldByIdCache = map;
     }
@@ -75,7 +129,53 @@ function assignBlockIds(
   };
 
   let modified = false;
+
+  // Carry ids across a change of block kind (see the doc comment).
+  const carried = new Map<number, string>();
+  if (old) {
+    const oldById = getOldById()!;
+    const taken = new Set<string>();
+    for (const [id, holder] of oldById) {
+      if (!holder.isBlock || byId.has(id)) continue; // not a block, or still present
+      // Unwrap: the container is gone and its paragraph is now a block.
+      if (TEXT_AND_RECURSE_TYPES.has(holder.type) && holder.firstChildId) {
+        const inner = byId.get(holder.firstChildId);
+        const wasBlock = oldById.get(holder.firstChildId)?.isBlock;
+        if (inner?.length === 1 && inner[0]!.isBlock && wasBlock === false) {
+          tr.setNodeAttribute(inner[0]!.pos, "dataBlockId", id);
+          taken.add(id);
+          modified = true;
+          continue;
+        }
+      }
+      // Retype: exactly one id-less block now sits where the holder was.
+      const at = old.mapPos(holder.pos);
+      const here = missing.filter((m) => m.isBlock && m.pos === at && !carried.has(m.pos));
+      if (here.length === 1) {
+        carried.set(here[0]!.pos, id);
+        taken.add(id);
+      }
+    }
+    // Wrap: an id-less container whose first paragraph holds a (former) block's id.
+    for (const m of missing) {
+      if (carried.has(m.pos) || !TEXT_AND_RECURSE_TYPES.has(m.node.type.name)) continue;
+      const first = m.node.firstChild;
+      const innerId = (first?.attrs?.dataBlockId as string | null) ?? null;
+      if (!first || first.type.name !== "paragraph" || !innerId || taken.has(innerId)) continue;
+      if (byId.get(innerId)?.length !== 1 || !oldById.get(innerId)?.isBlock) continue;
+      carried.set(m.pos, innerId);
+      taken.add(innerId);
+      tr.setNodeAttribute(m.pos + 1, "dataBlockId", generate());
+    }
+  }
+
   for (const m of missing) {
+    const carriedId = carried.get(m.pos);
+    if (carriedId) {
+      tr.setNodeAttribute(m.pos, "dataBlockId", carriedId);
+      modified = true;
+      continue;
+    }
     // Split-at-start detection (the splitListItem shape): the id stayed on the
     // now-EMPTY first half while the id-less second half carries all of the
     // block's text. Identity follows content — swap, so host-persisted branch
@@ -152,9 +252,41 @@ function fragmentHasBlock(frag: Fragment, types: Set<string>): boolean {
  * O(n) dedup walk.
  */
 function stepMayAffectIds(step: unknown, types: Set<string>): boolean {
-  const s = step as { slice?: { content: Fragment }; attr?: string };
+  const s = step as { slice?: { content: Fragment }; attr?: string; gapFrom?: number };
   if (s.attr === "dataBlockId") return true;
+  // A ReplaceAroundStep restructures around kept content: wrap, lift, retype.
+  // A lift carries an EMPTY slice yet turns a list item's paragraph into a
+  // block, so the slice alone cannot tell. Typing never produces one.
+  if (typeof s.gapFrom === "number") return true;
   return !!s.slice && fragmentHasBlock(s.slice.content, types);
+}
+
+/**
+ * Stamp an id on every block that lacks one (and repair duplicates), now, as
+ * one transaction outside the undo history. The extension runs this from
+ * `onCreate`, but Tiptap emits `create` a tick after mount — so anything that
+ * hands the editor to a host earlier (the `onReady` handle) calls it first, or
+ * the host's first snapshot would carry throwaway fallback ids. Returns whether
+ * anything was stamped. No-op once every block has an id.
+ */
+export function ensureBlockIds(editor: Editor): boolean {
+  const ext = editor.extensionManager.extensions.find((e) => e.name === "hiermarkBlockId");
+  if (!ext) return false;
+  const options = ext.options as BlockIdOptions;
+  const storage = ext.storage as BlockIdStorage;
+  if (options.deferInitialStamp?.()) {
+    storage.pendingStamp = true;
+    return false;
+  }
+  storage.pendingStamp = false;
+  const tr = editor.state.tr;
+  if (!assignBlockIds(editor.state.doc, tr, new Set(options.types), options.generate)) return false;
+  tr.setMeta("addToHistory", false);
+  // Mark the initial stamp so the host's onChange isn't fired for mount
+  // mechanics (it still refreshes snapshots — ids matter to consumers).
+  tr.setMeta("hiermarkInitialBlockIdStamp", true);
+  editor.view.dispatch(tr);
+  return true;
 }
 
 /**
@@ -171,7 +303,7 @@ function stepMayAffectIds(step: unknown, types: Set<string>): boolean {
  *    the first snapshot/branch;
  *  - ids are immutable and never remapped after the host persists them.
  */
-export const BlockId = Extension.create<BlockIdOptions>({
+export const BlockId = Extension.create<BlockIdOptions, BlockIdStorage>({
   name: "hiermarkBlockId",
 
   addOptions() {
@@ -181,16 +313,12 @@ export const BlockId = Extension.create<BlockIdOptions>({
     };
   },
 
+  addStorage() {
+    return { pendingStamp: false };
+  },
+
   onCreate() {
-    const types = new Set(this.options.types);
-    const tr = this.editor.state.tr;
-    if (assignBlockIds(this.editor.state.doc, tr, types, this.options.generate)) {
-      tr.setMeta("addToHistory", false);
-      // Mark the initial stamp so the host's onChange isn't fired for mount
-      // mechanics (it still refreshes snapshots — ids matter to consumers).
-      tr.setMeta("hiermarkInitialBlockIdStamp", true);
-      this.editor.view.dispatch(tr);
-    }
+    ensureBlockIds(this.editor);
   },
 
   addGlobalAttributes() {
@@ -213,11 +341,26 @@ export const BlockId = Extension.create<BlockIdOptions>({
   addProseMirrorPlugins() {
     const types = new Set(this.options.types);
     const generate = this.options.generate;
+    const storage = this.storage;
+    const deferInitialStamp = this.options.deferInitialStamp;
     return [
       new Plugin({
         key: new PluginKey("hiermarkBlockId"),
         appendTransaction(transactions, _oldState, newState) {
           if (!transactions.some((t) => t.docChanged)) return null;
+          const local = transactions.some((t) => t.docChanged && !isRemoteTransaction(t));
+          // The binding rendering an EMPTY shared document produces the
+          // editor's placeholder paragraph; stamping it would write it back.
+          if (!local && deferInitialStamp?.()) {
+            storage.pendingStamp = true;
+            return null;
+          }
+          // A deferred mount-time stamp rides along with the first local edit.
+          if (storage.pendingStamp && local) {
+            storage.pendingStamp = false;
+            const tr = newState.tr;
+            return assignBlockIds(newState.doc, tr, types, generate) ? tr : null;
+          }
           // The full-doc dedup walk is only needed when a transaction inserted
           // block-level content — a split, paste, drop, or undo can create a
           // missing or duplicate id. Plain text edits never do, so we skip the
