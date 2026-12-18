@@ -47,6 +47,37 @@ export function computeFold(nodes: FoldNodeMeta[], folded: Set<HiermarkBlockId>)
   return { hidden, toggleCollapsed };
 }
 
+/**
+ * The folded headings whose section hides the top-level node containing `pos`.
+ * Empty when that node is visible. Used to open a section the caret has
+ * entered: content hidden with `display: none` cannot show a caret, so typing
+ * there would be typing blind.
+ */
+export function foldedHeadingsHiding(
+  doc: PMNode,
+  folded: ReadonlySet<HiermarkBlockId>,
+  pos: number,
+): HiermarkBlockId[] {
+  if (!folded.size || !doc.childCount) return [];
+  const target = doc.resolve(Math.max(0, Math.min(pos, doc.content.size))).index(0);
+  const stack: { level: number; id: HiermarkBlockId | null }[] = [];
+  let hiding: HiermarkBlockId[] = [];
+  doc.forEach((node, _offset, index) => {
+    if (index > target) return;
+    const level = node.type.name === "heading" ? ((node.attrs?.level as number) ?? 1) : null;
+    if (level != null) {
+      while (stack.length && stack[stack.length - 1]!.level >= level) stack.pop();
+    }
+    if (index === target) {
+      // A heading is hidden by folded ANCESTORS only; a body block by any folded heading above.
+      hiding = stack.filter((f) => f.id && folded.has(f.id)).map((f) => f.id!);
+    }
+    if (level != null)
+      stack.push({ level, id: (node.attrs?.dataBlockId as string | null) ?? null });
+  });
+  return hiding;
+}
+
 export interface BlockFoldContext {
   folded: Set<HiermarkBlockId>;
   editable: boolean;

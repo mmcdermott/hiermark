@@ -28,7 +28,12 @@ import { ImagePopover } from "./components/ImagePopover";
 import { BubbleToolbar } from "./components/BubbleToolbar";
 import type { ImageEditTarget, ImageEditorContext } from "./extensions/image-editor";
 import { createHocuspocusCollab, flushAndDestroy } from "./collab/hocuspocus";
-import { BlockFold, blockFoldKey, type BlockFoldContext } from "./extensions/block-fold";
+import {
+  BlockFold,
+  blockFoldKey,
+  foldedHeadingsHiding,
+  type BlockFoldContext,
+} from "./extensions/block-fold";
 import {
   BlockGutter,
   blockGutterKey,
@@ -165,6 +170,32 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     () => new Set(props.collapsedBlockIds ?? []),
   );
   const foldRef = useRef<BlockFoldContext | null>(null);
+  // `collapsedBlockIds` stays live after mount: when its CONTENT changes the
+  // fold state follows it. A fresh iterable holding the same ids is not a
+  // change, so it never undoes a toggle the user made in between.
+  const collapsedKey = props.collapsedBlockIds
+    ? [...props.collapsedBlockIds].sort().join("\u0000")
+    : "";
+  const lastCollapsedKey = useRef(collapsedKey);
+  useEffect(() => {
+    if (collapsedKey === lastCollapsedKey.current) return;
+    lastCollapsedKey.current = collapsedKey;
+    setFoldedSet(new Set(collapsedKey ? collapsedKey.split("\u0000") : []));
+  }, [collapsedKey]);
+  // Open any folded section the caret has entered (Enter at the end of a
+  // folded heading, arrowing down into it, a programmatic focus): hidden
+  // content cannot show a caret, so the user would be typing blind.
+  const revealSelection = useCallback((state: EditorState) => {
+    const folded = foldRef.current?.folded;
+    if (!folded?.size) return;
+    const hiding = foldedHeadingsHiding(state.doc, folded, state.selection.head);
+    if (!hiding.length) return;
+    setFoldedSet((prev) => {
+      const next = new Set(prev);
+      for (const id of hiding) next.delete(id);
+      return next;
+    });
+  }, []);
   // The annotation popover currently open (Floating UI).
   const [openAnnotation, setOpenAnnotation] = useState<OpenAnnotation | null>(null);
   // The math node being edited (click-to-edit LaTeX popover).
@@ -408,6 +439,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       snapshotTimerRef.current = setTimeout(() => onSnapshotChange?.(snapshotOf(editor)), 300);
     },
     onSelectionUpdate({ editor }) {
+      revealSelection(editor.state);
       const id = activeBlockIdAt(editor.state);
       if (id !== lastActiveBlock.current) {
         lastActiveBlock.current = id;
