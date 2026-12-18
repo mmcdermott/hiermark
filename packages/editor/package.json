@@ -80,6 +80,7 @@
     "@tiptap/react": "^3",
     "@tiptap/starter-kit": "^3",
     "@tiptap/suggestion": "^3",
+    "@tiptap/y-tiptap": "^3.0.5",
     "katex": "^0.16.4",
     "lowlight": "^3.3.0",
     "nanoid": "^5"
