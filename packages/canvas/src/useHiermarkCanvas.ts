@@ -106,13 +106,21 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const activeRef = useRef(activeSurfaceId);
   activeRef.current = activeSurfaceId;
 
+  const onActiveSurfaceChange = props.onActiveSurfaceChange;
   const activate = useCallback(
     (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null = null) => {
+      // Compare against the live active surface (two activations in one tick
+      // must not both read as a surface change), then advance it; the next
+      // render re-syncs it with a controlled `activeSurfaceId`.
+      const previousSurfaceId = activeRef.current;
+      const reason = previousSurfaceId === surfaceId ? "block" : "surface";
+      activeRef.current = surfaceId;
       setInternalActiveSurface(surfaceId);
       setInternalActiveBlock(blockId);
-      onActiveChange?.({ surfaceId, blockId });
+      onActiveChange?.({ surfaceId, blockId, reason });
+      if (reason === "surface") onActiveSurfaceChange?.({ surfaceId, previousSurfaceId });
     },
-    [onActiveChange],
+    [onActiveChange, onActiveSurfaceChange],
   );
 
   const onOperationError = props.onOperationError;

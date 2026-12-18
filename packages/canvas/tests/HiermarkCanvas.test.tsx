@@ -345,7 +345,11 @@ describe("HiermarkCanvas", () => {
       container.querySelector<HTMLElement>('[data-surface-id="s_b"] .hiermark-surface-open')!,
     );
     await waitFor(() =>
-      expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_b", blockId: null }),
+      expect(onActiveChange).toHaveBeenLastCalledWith({
+        surfaceId: "s_b",
+        blockId: null,
+        reason: "surface",
+      }),
     );
 
     // Delete A (ancestor of active B).
@@ -357,7 +361,11 @@ describe("HiermarkCanvas", () => {
 
     // Active must fall back to A's parent (root), not stay on the orphaned B.
     await waitFor(() =>
-      expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_root", blockId: null }),
+      expect(onActiveChange).toHaveBeenLastCalledWith({
+        surfaceId: "s_root",
+        blockId: null,
+        reason: "surface",
+      }),
     );
   });
 
@@ -383,10 +391,18 @@ describe("HiermarkCanvas", () => {
     const canvasEl = container.querySelector<HTMLElement>(".hiermark-canvas")!;
 
     fireEvent.keyDown(canvasEl, { key: "ArrowRight", altKey: true });
-    expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenLastCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
 
     fireEvent.keyDown(canvasEl, { key: "ArrowLeft", altKey: true });
-    expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_root", blockId: null });
+    expect(onActiveChange).toHaveBeenLastCalledWith({
+      surfaceId: "s_root",
+      blockId: null,
+      reason: "surface",
+    });
   });
 
   it("collapses a surface via its header toggle", async () => {
@@ -474,7 +490,11 @@ describe("HiermarkCanvas", () => {
       '[data-surface-id="s_a"] .hiermark-surface-body',
     )!;
     fireEvent.mouseDown(body);
-    expect(onActiveChange).toHaveBeenLastCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenLastCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
   });
 
   it("applies the appearance class on the canvas root", async () => {
@@ -886,6 +906,10 @@ describe("HiermarkCanvas", () => {
       expect(open).not.toBeNull();
     });
     fireEvent.click(open!);
-    expect(onActiveChange).toHaveBeenCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
   });
 });

@@ -542,6 +542,14 @@ export type HiermarkCanvasEditorDefaults = Partial<
   >
 >;
 
+/** Payload of {@link HiermarkCanvasProps.onActiveChange}. */
+export interface HiermarkActiveChangeEvent {
+  surfaceId: HiermarkSurfaceId;
+  blockId?: HiermarkBlockId | null;
+  /** `"surface"`: the active surface changed. `"block"`: same surface, different block. */
+  reason: "surface" | "block";
+}
+
 export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> {
   rootSurfaceId: HiermarkSurfaceId;
   surfaces: Record<HiermarkSurfaceId, HiermarkSurface<SurfaceMeta>>;
@@ -577,9 +585,22 @@ export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> 
   className?: string;
 
   onReady?: (handle: HiermarkCanvasHandle) => void;
-  onActiveChange?: (active: {
+  /**
+   * Called on **every** activation: when another surface becomes active and
+   * also each time the caret moves to a different block inside the active
+   * surface. `reason` says which: `"surface"` when the active surface changed,
+   * `"block"` when only the block did. To react to surface changes only (e.g.
+   * to reset per-surface UI), check `reason` or use
+   * {@link HiermarkCanvasProps.onActiveSurfaceChange}.
+   */
+  onActiveChange?: (active: HiermarkActiveChangeEvent) => void;
+  /**
+   * Called only when the active **surface** changes — never for caret moves
+   * between blocks of the same surface.
+   */
+  onActiveSurfaceChange?: (event: {
     surfaceId: HiermarkSurfaceId;
-    blockId?: HiermarkBlockId | null;
+    previousSurfaceId: HiermarkSurfaceId;
   }) => void;
   /**
    * Called whenever a surface's save state changes (see
