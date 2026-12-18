@@ -38,3 +38,44 @@ test("clicking deep in a long surface that has a child does not move the page (#
   expect(box.y).toBeLessThan(768);
   await expect(para).toContainText("x");
 });
+
+test("activating a short surface after a long one leaves no phantom scroll area (#109)", async ({
+  page,
+}) => {
+  await open(page);
+  const size = () =>
+    page.evaluate(() => {
+      const root = document.querySelector(".hiermark-canvas");
+      const svg = root.querySelector("svg.hiermark-connectors");
+      const columnsBottom = Math.max(
+        ...[...root.querySelectorAll(".hiermark-column")].map(
+          (c) =>
+            c.getBoundingClientRect().bottom - root.getBoundingClientRect().top + root.scrollTop,
+        ),
+      );
+      return {
+        clientHeight: root.clientHeight,
+        scrollHeight: root.scrollHeight,
+        svgHeight: svg ? svg.getBoundingClientRect().height : 0,
+        columnsBottom,
+      };
+    });
+  // The long root is active: the canvas genuinely scrolls.
+  const before = await size();
+  expect(before.scrollHeight).toBeGreaterThan(before.clientHeight + 500);
+
+  // Open the child: the root condenses to a short card, so nothing is tall.
+  await page.locator(`${surface("s_child")} .hiermark-surface-open`).click();
+  await page.waitForSelector(`${surface("s_child")} .tiptap`);
+  await expect
+    .poll(async () => {
+      const s = await size();
+      return s.scrollHeight - s.clientHeight;
+    })
+    .toBeLessThanOrEqual(1);
+  const after = await size();
+  expect(after.columnsBottom).toBeLessThan(after.clientHeight);
+  expect(after.svgHeight).toBeLessThanOrEqual(after.clientHeight);
+  // And the connector to the active child is still drawn.
+  await expect(page.locator("svg.hiermark-connectors path")).toHaveCount(1);
+});

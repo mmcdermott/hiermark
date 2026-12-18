@@ -57,7 +57,8 @@ interface OverlayProps<EdgeMeta = unknown> {
 /**
  * One SVG overlay drawing a path per branch edge, from each source block's DOM
  * rect to its child surface card. Mounted as the last child of `.hiermark-canvas`
- * (which is `position: relative`), sized to the scroll-content box so paths
+ * (which is `position: relative`), sized to the columns' bounding box (never to
+ * the root's own scroll size, which the overlay itself contributes to) so paths
  * live in content coordinates and scroll with the columns for free.
  */
 export function HiermarkConnectorsOverlay<EdgeMeta = unknown>({
@@ -81,6 +82,7 @@ export function HiermarkConnectorsOverlay<EdgeMeta = unknown>({
   const [geom, setGeom] = useState<EdgeGeometry<EdgeMeta>[]>([]);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const raf = useRef(0);
+  const svgRef = useRef<SVGSVGElement>(null);
 
   // Volatile measure inputs flow through a ref so `measure` (and `schedule`)
   // keep ONE identity: the ResizeObserver effect below depends on `schedule`,
@@ -144,10 +146,25 @@ export function HiermarkConnectorsOverlay<EdgeMeta = unknown>({
       out.push({ edge, ...g, state: connectorState(edge, activePath) });
     }
     setGeom(out);
-    setSize({
-      w: Math.max(root.scrollWidth, root.clientWidth),
-      h: Math.max(root.scrollHeight, root.clientHeight),
-    });
+    // Size the overlay from the CONTENT (the columns and any other laid-out
+    // child), never from the root's scrollWidth/scrollHeight: those include
+    // this absolutely-positioned SVG itself, so once it had grown to a tall
+    // layout it kept the root that tall forever — a blank scrollable area
+    // after activating a short surface.
+    let right = 0;
+    let bottom = 0;
+    for (const el of Array.from(root.children) as HTMLElement[]) {
+      if (el.contains(svgRef.current)) continue; // the overlay's own wrapper
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue; // display:none
+      right = Math.max(right, rect.right - rootRect.left + scroll.left);
+      bottom = Math.max(bottom, rect.bottom - rootRect.top + scroll.top);
+    }
+    const next = {
+      w: Math.ceil(Math.max(right, root.clientWidth)),
+      h: Math.ceil(Math.max(bottom, root.clientHeight)),
+    };
+    setSize((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
   }, [rootRef]);
 
   const schedule = useCallback(() => {
@@ -189,11 +206,12 @@ export function HiermarkConnectorsOverlay<EdgeMeta = unknown>({
   const Connector = slots?.Connector ?? DefaultConnector;
   return (
     <svg
+      ref={svgRef}
       className="hiermark-connectors"
       width={size.w || undefined}
       height={size.h || undefined}
       aria-hidden="true"
-      style={{ position: "absolute", inset: 0, pointerEvents: "none", overflow: "visible" }}
+      style={{ position: "absolute", top: 0, left: 0, pointerEvents: "none", overflow: "visible" }}
     >
       {geom.map((g) => (
         <Connector
