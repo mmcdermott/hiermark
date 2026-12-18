@@ -168,6 +168,11 @@ interface ItemProps {
   branchChildren: Record<string, HiermarkBranchChildSummary[]>;
   /** Hand keyboard focus into a surface's editor (parks until it mounts). */
   focusEditor: (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null) => void;
+  /** Await a create action, then focus the surface it created (see `behavior.focusCreatedSurface`). */
+  createAndFocus: (
+    sourceSurfaceId: HiermarkSurfaceId,
+    created: Promise<HiermarkSurfaceId | null>,
+  ) => void;
   sortable: boolean;
   depth: number;
   /** 1-based position among this column's surfaces (ARIA tree). */
@@ -183,6 +188,7 @@ function SurfaceItem({
   registerHandle,
   branchChildren,
   focusEditor,
+  createAndFocus,
   sortable,
   depth,
   posinset,
@@ -410,9 +416,12 @@ function SurfaceItem({
       {...(canAddSiblingFromHeader
         ? {
             onAddSibling: () =>
-              void canvas.actions.addSibling(
+              createAndFocus(
                 item.incomingEdge!.fromSurfaceId,
-                item.incomingEdge!.fromBlockId,
+                canvas.actions.addSibling(
+                  item.incomingEdge!.fromSurfaceId,
+                  item.incomingEdge!.fromBlockId,
+                ),
               ),
           }
         : {})}
@@ -456,7 +465,9 @@ function SurfaceItem({
           canvas.actions.updateSnapshot(surface.id, handle.getSnapshot());
         }}
         onChange={scheduleSave}
-        onBranchRequest={(event) => void canvas.actions.branchFromBlock(event)}
+        onBranchRequest={(event) =>
+          createAndFocus(event.surfaceId, canvas.actions.branchFromBlock(event))
+        }
         onSnapshotChange={(snapshot) => canvas.actions.updateSnapshot(surface.id, snapshot)}
         onActiveBlockChange={(blockId) => canvas.actions.activate(surface.id, blockId)}
         onOpenBranchChild={(e) => canvas.actions.activate(e.childSurfaceId, null)}
@@ -962,10 +973,60 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const focusEditor = useCallback(
     (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null) => {
       const handle = editorHandlesRef.current.get(surfaceId);
-      if (handle) focusHandle(handle, blockId);
-      else pendingFocusRef.current = { surfaceId, blockId };
+      if (handle) {
+        pendingFocusRef.current = null;
+        focusHandle(handle, blockId);
+      } else pendingFocusRef.current = { surfaceId, blockId };
     },
     [focusHandle],
+  );
+  // A parked focus request is a promise to move focus "when that editor
+  // mounts" — it must not outlive the user's intent. It expires when:
+  //  - focus moves anywhere else in the meantime (the user clicked a title
+  //    input while the editor was still connecting; a host focused its own
+  //    control), or
+  //  - a different surface becomes active.
+  // Otherwise a late-mounting editor yanked focus out of whatever the user was
+  // typing into.
+  useEffect(() => {
+    const doc = rootRef.current?.ownerDocument;
+    if (!doc) return;
+    const onFocusIn = () => {
+      pendingFocusRef.current = null;
+    };
+    doc.addEventListener("focusin", onFocusIn);
+    return () => doc.removeEventListener("focusin", onFocusIn);
+  }, []);
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (pending && pending.surfaceId !== canvas.activeSurfaceId) pendingFocusRef.current = null;
+  }, [canvas.activeSurfaceId]);
+
+  // After a create action activates a new surface, put the caret in it (parked
+  // until its editor mounts) so the user can type straight away — unless the
+  // host opted out or has already put focus in a control of its own.
+  const focusCreatedRef = useRef(behavior.focusCreatedSurface);
+  focusCreatedRef.current = behavior.focusCreatedSurface;
+  const createAndFocus = useCallback(
+    (sourceSurfaceId: HiermarkSurfaceId, created: Promise<HiermarkSurfaceId | null>) => {
+      void created.then((surfaceId) => {
+        if (!surfaceId || focusCreatedRef.current !== "editor") return;
+        const doc = rootRef.current?.ownerDocument;
+        const focused = doc?.activeElement as HTMLElement | null | undefined;
+        if (
+          focused &&
+          focused !== doc?.body &&
+          focused.matches?.(
+            "input, textarea, select, [contenteditable]:not([contenteditable='false'])",
+          ) &&
+          !surfaceEl(sourceSurfaceId)?.contains(focused)
+        ) {
+          return; // the host (or the user) already put focus somewhere deliberate
+        }
+        focusEditor(surfaceId, null);
+      });
+    },
+    [focusEditor, surfaceEl],
   );
   const registerHandle = useCallback(
     (surfaceId: HiermarkSurfaceId, handle: HiermarkEditorHandle | null) => {
@@ -1261,10 +1322,13 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
                       siblingCount={group.items.length}
                       isAppend={isAppend}
                       onAddSibling={() =>
-                        void canvas.actions.addSibling(anchor!.fromSurfaceId, anchor!.fromBlockId, {
-                          insertOrder,
-                          ...(afterEdgeId ? { afterEdgeId } : {}),
-                        })
+                        createAndFocus(
+                          anchor!.fromSurfaceId,
+                          canvas.actions.addSibling(anchor!.fromSurfaceId, anchor!.fromBlockId, {
+                            insertOrder,
+                            ...(afterEdgeId ? { afterEdgeId } : {}),
+                          }),
+                        )
                       }
                     />
                   );
@@ -1307,6 +1371,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
                             registerHandle={registerHandle}
                             branchChildren={childrenBySurface.get(item.surface.id) ?? NO_CHILDREN}
                             focusEditor={focusEditor}
+                            createAndFocus={createAndFocus}
                             sortable={sortable}
                             depth={column.depth}
                             posinset={

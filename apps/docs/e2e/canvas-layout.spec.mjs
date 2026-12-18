@@ -7,7 +7,7 @@ import { test, expect } from "@playwright/test";
 test.use({ viewport: { width: 1366, height: 768 } });
 
 const canvas = ".hiermark-canvas";
-const surface = (id) => `[data-surface-id="${id}"]`;
+const surface = (id) => `.hiermark-surface[data-surface-id="${id}"]`;
 
 async function open(page, query = "") {
   await page.goto(`?fixture=canvas${query}`, { waitUntil: "networkidle" });
@@ -78,4 +78,31 @@ test("activating a short surface after a long one leaves no phantom scroll area 
   expect(after.svgHeight).toBeLessThanOrEqual(after.clientHeight);
   // And the connector to the active child is still drawn.
   await expect(page.locator("svg.hiermark-connectors path")).toHaveCount(1);
+});
+
+test("branching from a block focuses the new surface: typing lands in the child (#122)", async ({
+  page,
+}) => {
+  await open(page, "&delay=150");
+  // Put the caret in a paragraph, then use that block's branch button.
+  const para = page.locator('[data-block-id="blk_p2"]');
+  await para.click();
+  await para.hover();
+  const button = page.locator('.hiermark-branch-button[data-hiermark-branch-for="blk_p2"]');
+  await button.click();
+
+  const child = page.locator(surface("s_new0"));
+  await child.waitFor();
+  // No click into the child: the keystrokes must land there on their own.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const el = document.activeElement;
+        return el?.closest("[data-surface-id]")?.getAttribute("data-surface-id") ?? el?.tagName;
+      }),
+    )
+    .toBe("s_new0");
+  await page.keyboard.type("typed without clicking");
+  await expect(child.locator(".tiptap")).toContainText("typed without clicking");
+  await expect(page.locator(surface("s_root"))).not.toContainText("typed without clicking");
 });

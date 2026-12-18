@@ -30,12 +30,18 @@ export interface HiermarkCanvasActions {
   activate(surfaceId: HiermarkSurfaceId, blockId?: HiermarkBlockId | null): void;
   updateSnapshot(surfaceId: HiermarkSurfaceId, snapshot: HiermarkSurfaceSnapshot): void;
   toggleCollapsed(surfaceId: HiermarkSurfaceId): void;
-  branchFromBlock(event: HiermarkBranchRequestEvent): Promise<void>;
+  /**
+   * Resolves with the id of the surface the host created **and** the canvas
+   * activated, or `null` when nothing was created/activated (blocked, failed,
+   * or the host returned `activate: false`).
+   */
+  branchFromBlock(event: HiermarkBranchRequestEvent): Promise<HiermarkSurfaceId | null>;
+  /** Same resolution contract as {@link HiermarkCanvasActions.branchFromBlock}. */
   addSibling(
     fromSurfaceId: HiermarkSurfaceId,
     fromBlockId: HiermarkBlockId,
     opts?: { insertOrder?: number; afterEdgeId?: string },
-  ): Promise<void>;
+  ): Promise<HiermarkSurfaceId | null>;
   /**
    * Resolves `true` when the host handler committed the reorder, `false` when
    * it rejected (the error went to `onOperationError`) — so callers (e.g. the
@@ -169,8 +175,8 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       fromSurfaceId: HiermarkSurfaceId,
       fromBlockId: HiermarkBlockId,
       opts?: { insertOrder?: number; afterEdgeId?: string },
-    ) => {
-      if (!props.handlers.createSiblingSurface) return;
+    ): Promise<HiermarkSurfaceId | null> => {
+      if (!props.handlers.createSiblingSurface) return null;
       // The behavior flag is enforced at the ACTION layer (not only in
       // rendering), so a gutter affordance, custom slot, or imperative call
       // can't bypass a host that disabled sibling creation.
@@ -181,7 +187,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           blocked: true,
           reason: "behavior.enableSiblingBranchCreation is false",
         });
-        return;
+        return null;
       }
       // The canvas is the single source of order truth: resolve where the new
       // sibling lands and which existing siblings shift, so every host gets
@@ -197,6 +203,7 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           ? (group.find((e) => e.id === afterEdgeId)?.order ?? appendOrder - 1) + 1
           : appendOrder);
       const { shiftedSiblingOrders } = computeSiblingInsert(group, insertOrder);
+      let created: HiermarkSurfaceId | null = null;
       await withPending(fromSurfaceId, "create-sibling", async () => {
         const result = await props.handlers.createSiblingSurface!({
           fromSurfaceId,
@@ -205,14 +212,18 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           order: insertOrder,
           ...(Object.keys(shiftedSiblingOrders).length ? { shiftedSiblingOrders } : {}),
         });
-        if (result?.activate !== false && result?.surface) activate(result.surface.id, null);
+        if (result?.activate !== false && result?.surface) {
+          activate(result.surface.id, null);
+          created = result.surface.id;
+        }
       });
+      return created;
     },
     [props.handlers, behavior.enableSiblingBranchCreation, onOperationError, withPending, activate],
   );
 
   const branchFromBlock = useCallback(
-    async (event: HiermarkBranchRequestEvent) => {
+    async (event: HiermarkBranchRequestEvent): Promise<HiermarkSurfaceId | null> => {
       // A block that already has a branch child presents an "add sibling"
       // affordance — route it to the sibling path (append) when the host
       // supports it, so the two affordances hit the handlers the design
@@ -225,21 +236,21 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
             blocked: true,
             reason: "behavior.enableSiblingBranchCreation is false",
           });
-          return;
+          return null;
         }
-        await addSibling(event.surfaceId, event.blockId);
-        return;
+        return addSibling(event.surfaceId, event.blockId);
       }
       // Respect the behavior flag even if a stray affordance fired.
-      if (!behavior.enableBranchCreation) return;
+      if (!behavior.enableBranchCreation) return null;
       const createSurfaceFromBlock = props.handlers.createSurfaceFromBlock;
       if (!createSurfaceFromBlock) {
         devWarn(
           "no-create-handler",
           "a branch was requested but handlers.createSurfaceFromBlock is not set — provide it or set behavior.enableBranchCreation to false.",
         );
-        return;
+        return null;
       }
+      let created: HiermarkSurfaceId | null = null;
       await withPending(event.surfaceId, "create-branch", async () => {
         const result = await createSurfaceFromBlock({
           sourceSurfaceId: event.surfaceId,
@@ -251,8 +262,10 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         });
         if (result?.activate !== false && result?.surface) {
           activate(result.surface.id, null);
+          created = result.surface.id;
         }
       });
+      return created;
     },
     [
       props.handlers,

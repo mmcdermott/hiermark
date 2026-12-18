@@ -173,6 +173,19 @@ export interface HiermarkCanvasBehaviorConfig {
   enableKeyboardNavigation: boolean;
   branchPolicy: HiermarkBranchPolicy;
   deleteSurfacePolicy: HiermarkDeleteSurfacePolicy;
+  /**
+   * Where keyboard focus goes after the canvas activates a surface the host
+   * just created (a branch or a sibling). `"editor"` (default) moves the caret
+   * into the new surface's editor as soon as it mounts, so the user can type
+   * immediately. `"none"` leaves focus where it is.
+   *
+   * Even with `"editor"`, the canvas yields to the host: if a text input,
+   * textarea, select or contenteditable outside the source surface has focus
+   * when the create handler resolves, or takes focus before the new editor
+   * mounts (e.g. a title input the host focuses itself), the canvas does not
+   * move focus.
+   */
+  focusCreatedSurface: "editor" | "none";
 }
 
 // ---------------------------------------------------------------------------

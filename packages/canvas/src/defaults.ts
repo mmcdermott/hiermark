@@ -27,6 +27,7 @@ export const defaultBehavior: HiermarkCanvasBehaviorConfig = {
   enableKeyboardNavigation: true,
   branchPolicy: "bubble-up",
   deleteSurfacePolicy: "prevent-if-has-children",
+  focusCreatedSurface: "editor",
 };
 
 export function resolveLayout(
