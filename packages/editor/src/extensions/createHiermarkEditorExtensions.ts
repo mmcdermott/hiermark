@@ -5,11 +5,11 @@ import { TaskItem } from "@tiptap/extension-task-item";
 import { Placeholder } from "@tiptap/extension-placeholder";
 import { TableKit } from "@tiptap/extension-table";
 import { Image } from "@tiptap/extension-image";
-import { Markdown } from "@tiptap/markdown";
 import { Collaboration } from "@tiptap/extension-collaboration";
 import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 
 import { BlockId } from "./block-id";
+import { HiermarkMarkdown } from "./markdown";
 import { HiermarkCodeBlock } from "./code-block";
 import { HiermarkBlockMath, HiermarkInlineMath, type HiermarkMathClick } from "./math";
 import { ImageUpload, type ImageUploadContext } from "./image-upload";
@@ -126,7 +126,7 @@ export function createHiermarkEditorExtensions(
       ...(isAllowedLinkHref ? { isAllowedLinkHref } : {}),
     }),
     Placeholder.configure({ placeholder }),
-    Markdown,
+    HiermarkMarkdown,
     BlockId.configure(blockIdTypes ? { types: blockIdTypes } : {}),
   ];
 
