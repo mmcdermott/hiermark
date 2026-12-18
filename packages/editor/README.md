@@ -93,12 +93,27 @@ while the editor is mounted, not only the first connect:
 | `"connected"`    | the socket is open; the document has not synced yet                                      |
 | `"synced"`       | the server's state has arrived; edits flow both ways                                     |
 | `"disconnected"` | the transport dropped after it was up; the editor stays editable and merges on reconnect |
+| `"closed"`       | the server closed this document while the socket stayed open (see below)                 |
 | `"timedout"`     | no first sync within `initialSyncTimeoutMs`; `value` is shown read-only until it arrives |
 | `"unauthorized"` | the server rejected the token (`onError` fires too)                                      |
 | `"error"`        | connecting failed after `maxRetries` (default 3); the error state with Retry is shown    |
 
 "Saved" is honestly `status === "synced"` **and** the last `onUnsyncedChangesChange`
 count at `0` — the count stays above zero while disconnected or reconnecting.
+
+**A document the server closes.** Hocuspocus `closeConnections(documentName)`
+(a reset, or the document was deleted) closes one document and leaves the
+socket open. The editor reports `"closed"` as soon as the server says so, and
+stays mounted with its content; nothing typed reaches the server while closed.
+By default it re-opens the document about half a second later, with a freshly
+resolved token: `"connecting"`, then `"synced"` — or `"unauthorized"` (and
+`onError`) if the server no longer serves it, which is where it stays. Set
+`reattachOnServerClose: false` to stay on `"closed"` and decide yourself
+(remove the surface, or remount the editor to reconnect). The editor also
+stays on `"closed"` after `maxRetries` closes in a row with no sync in between.
+A custom `runtime` provider takes part by emitting `close` while its transport
+is up, and may implement `reattach()`; without it the editor re-opens the
+document through `runtime.connect()`.
 
 **`token`** is a string or a resolver. A resolver runs on every connect and
 reconnect, so a short-lived JWT is never presented stale.
