@@ -4,6 +4,7 @@ import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 
 import type { HiermarkBlockId } from "../types";
+import { inlineEditTouches } from "./inline-edit";
 
 export interface FoldNodeMeta {
   /** Heading level 1–6, or null for a body block. */
@@ -171,10 +172,13 @@ export const BlockFold = Extension.create<BlockFoldOptions>({
         state: {
           init: (_config, state) => build(state.doc, getContext),
           apply(tr, value, _oldState, newState) {
-            if (tr.docChanged || tr.getMeta(blockFoldKey)) {
-              return build(newState.doc, getContext);
-            }
-            return value;
+            if (tr.getMeta(blockFoldKey)) return build(newState.doc, getContext);
+            if (!tr.docChanged) return value;
+            // Folding is a function of the top-level blocks' kind, level and
+            // id. An inline edit changes none of those, so the decorations
+            // only move: map them instead of rebuilding every one.
+            if (inlineEditTouches(tr)) return value.map(tr.mapping, tr.doc);
+            return build(newState.doc, getContext);
           },
         },
         props: {

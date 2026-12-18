@@ -1,6 +1,6 @@
 import { Extension } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 
 import {
@@ -16,6 +16,7 @@ import type {
   HiermarkSurfaceId,
   HiermarkSurfaceSnapshot,
 } from "../types";
+import { inlineEditTouches, type InlineEditTouch } from "../extensions/inline-edit";
 import { recognizeAnnotations } from "./recognize";
 
 export interface AnnotationLayerContext<Ctx = unknown> {
@@ -36,6 +37,8 @@ export interface AnnotationLayerContext<Ctx = unknown> {
 interface AnnotationPluginValue {
   decoSet: DecorationSet;
   hitsById: Map<string, HiermarkAnnotationHit>;
+  /** A recognizer emitted a hit for another block: updates must be full rebuilds. */
+  crossBlock: boolean;
 }
 
 export interface AnnotationLayerOptions {
@@ -112,31 +115,46 @@ function chipEl(hit: HiermarkAnnotationHit): HTMLElement {
   return span;
 }
 
-function build(doc: PMNode, ctx: AnnotationLayerContext | null): AnnotationPluginValue {
-  if (!ctx) return { decoSet: DecorationSet.empty, hitsById: new Map() };
-  const hitsById = new Map<string, HiermarkAnnotationHit>();
+const EMPTY: AnnotationPluginValue = {
+  decoSet: DecorationSet.empty,
+  hitsById: new Map(),
+  crossBlock: false,
+};
 
-  const snapshot = ctx.computeSnapshot
-    ? ctx.computeSnapshot(doc)
-    : surfaceSnapshotFromDoc(doc, { surfaceId: ctx.surfaceId, rootBlockId: ctx.rootBlockId });
-
+/**
+ * Recognize over `blocks` and turn the accepted hits into decorations. Shared
+ * by the full build (every block) and the incremental update (the blocks an
+ * inline edit touched), so both produce exactly the same decorations for a
+ * given block. Each decoration's spec carries its `blockId`, which is how the
+ * incremental path finds a block's stale decorations.
+ *
+ * `crossBlock` reports a recognizer that emitted a hit for a block other than
+ * the one it was given: such a registry cannot be updated block by block.
+ */
+function annotate(
+  ctx: AnnotationLayerContext,
+  blocks: HiermarkBlockSnapshot[],
+  indexByBlockId: Map<string, BlockTextIndex>,
+): { decos: Decoration[]; clickable: HiermarkAnnotationHit[]; crossBlock: boolean } {
+  let crossBlock = false;
+  const registry: AnnotationLayerContext["registry"] = {
+    types: ctx.registry.types.map((type) => ({
+      ...type,
+      recognize: (args) => {
+        const out = type.recognize(args);
+        if (out.some((h) => h.blockId && h.blockId !== args.block.id)) crossBlock = true;
+        return out;
+      },
+    })),
+  };
   const textByBlockId: Record<string, string> = {};
-  const indexByBlockId = new Map<string, BlockTextIndex>();
-  doc.descendants((node, pos, parent) => {
-    if (!isHiermarkBlockNode(node, parent)) return;
-    const id = (node.attrs?.dataBlockId as string | null) ?? null;
-    if (!id) return;
-    const index = buildBlockTextIndex(node, pos);
-    textByBlockId[id] = index.text;
-    indexByBlockId.set(id, index);
-  });
-
-  const blocks: HiermarkBlockSnapshot[] = snapshot.blockOrder
-    .map((id) => snapshot.blocks[id]!)
-    .filter((b) => b.id !== snapshot.rootBlockId);
+  for (const block of blocks) {
+    const index = indexByBlockId.get(block.id);
+    if (index) textByBlockId[block.id] = index.text;
+  }
 
   const hits = recognizeAnnotations({
-    registry: ctx.registry,
+    registry,
     surfaceId: ctx.surfaceId,
     blocks,
     textByBlockId,
@@ -145,13 +163,14 @@ function build(doc: PMNode, ctx: AnnotationLayerContext | null): AnnotationPlugi
 
   const placementOf = new Map(ctx.registry.types.map((t) => [t.name, t]));
   const decos: Decoration[] = [];
+  const clickable: HiermarkAnnotationHit[] = [];
 
   for (const hit of hits) {
     const type = placementOf.get(hit.type);
     const placement = type?.placement ?? "inline";
     const index = indexByBlockId.get(hit.blockId);
     if (!index) continue;
-    if (type?.render) hitsById.set(hit.id, hit); // clickable → opens a popover
+    if (type?.render) clickable.push(hit); // clickable → opens a popover
 
     if (
       (placement === "inline" || placement === "decoration" || placement === "popover") &&
@@ -167,11 +186,16 @@ function build(doc: PMNode, ctx: AnnotationLayerContext | null): AnnotationPlugi
       const extra = type?.inlineClass?.(hit, ctx.context);
       if (extra) classes.push(extra);
       decos.push(
-        Decoration.inline(from, to, {
-          class: classes.join(" "),
-          "data-annotation-type": hit.type,
-          "data-annotation-id": hit.id,
-        }),
+        Decoration.inline(
+          from,
+          to,
+          {
+            class: classes.join(" "),
+            "data-annotation-type": hit.type,
+            "data-annotation-id": hit.id,
+          },
+          { blockId: hit.blockId },
+        ),
       );
     } else if (placement === "block-chip" || placement === "gutter") {
       const at = Math.max(index.charToPos[0] ?? index.end - 1, index.end - 1);
@@ -180,12 +204,95 @@ function build(doc: PMNode, ctx: AnnotationLayerContext | null): AnnotationPlugi
           side: 1,
           key: `anno-${hit.id}`,
           ignoreSelection: true,
+          blockId: hit.blockId,
         }),
       );
     }
   }
 
-  return { decoSet: DecorationSet.create(doc, decos), hitsById };
+  return { decos, clickable, crossBlock };
+}
+
+function snapshotOf(doc: PMNode, ctx: AnnotationLayerContext): HiermarkSurfaceSnapshot {
+  return ctx.computeSnapshot
+    ? ctx.computeSnapshot(doc)
+    : surfaceSnapshotFromDoc(doc, { surfaceId: ctx.surfaceId, rootBlockId: ctx.rootBlockId });
+}
+
+function build(doc: PMNode, ctx: AnnotationLayerContext | null): AnnotationPluginValue {
+  if (!ctx) return EMPTY;
+  const snapshot = snapshotOf(doc, ctx);
+
+  const indexByBlockId = new Map<string, BlockTextIndex>();
+  doc.descendants((node, pos, parent) => {
+    if (!isHiermarkBlockNode(node, parent)) return;
+    const id = (node.attrs?.dataBlockId as string | null) ?? null;
+    if (!id) return;
+    indexByBlockId.set(id, buildBlockTextIndex(node, pos));
+  });
+
+  const blocks: HiermarkBlockSnapshot[] = snapshot.blockOrder
+    .map((id) => snapshot.blocks[id]!)
+    .filter((b) => b.id !== snapshot.rootBlockId);
+
+  const { decos, clickable, crossBlock } = annotate(ctx, blocks, indexByBlockId);
+  return {
+    decoSet: DecorationSet.create(doc, decos),
+    hitsById: new Map(clickable.map((hit) => [hit.id, hit])),
+    crossBlock,
+  };
+}
+
+/**
+ * Update after an inline edit (see {@link inlineEditTouches}): the block
+ * structure is unchanged, so every other block's decorations only move, and
+ * recognition re-runs for just the blocks whose text the edit is part of — the
+ * touched textblock's enclosing blocks. Returns null when that cannot be done
+ * safely (the caller then rebuilds in full).
+ */
+function update(
+  tr: Transaction,
+  value: AnnotationPluginValue,
+  ctx: AnnotationLayerContext,
+  touches: InlineEditTouch[],
+): AnnotationPluginValue | null {
+  if (value.crossBlock) return null;
+  const doc = tr.doc;
+  const mapped = value.decoSet.map(tr.mapping, doc);
+  if (!touches.length) return { ...value, decoSet: mapped }; // marks only: text unchanged
+
+  // Every block whose text includes a touched textblock: its ancestors that
+  // are blocks (a paragraph in a list item in a quote affects item and quote).
+  const indexByBlockId = new Map<string, BlockTextIndex>();
+  const ranges: { from: number; to: number }[] = [];
+  for (const touch of touches) {
+    const $pos = doc.resolve(touch.pos);
+    for (let depth = $pos.depth; depth > 0; depth--) {
+      const node = $pos.node(depth);
+      if (!isHiermarkBlockNode(node, $pos.node(depth - 1))) continue;
+      const id = (node.attrs?.dataBlockId as string | null) ?? null;
+      if (!id || indexByBlockId.has(id)) continue;
+      const pos = $pos.before(depth);
+      indexByBlockId.set(id, buildBlockTextIndex(node, pos));
+      ranges.push({ from: pos, to: pos + node.nodeSize });
+    }
+  }
+  if (!indexByBlockId.size) return { ...value, decoSet: mapped };
+
+  const snapshot = snapshotOf(doc, ctx);
+  const blocks = [...indexByBlockId.keys()]
+    .map((id) => snapshot.blocks[id])
+    .filter((b): b is HiermarkBlockSnapshot => !!b);
+  const { decos, clickable, crossBlock } = annotate(ctx, blocks, indexByBlockId);
+  if (crossBlock) return null;
+
+  const stale = ranges.flatMap(({ from, to }) =>
+    mapped.find(from, to, (spec) => indexByBlockId.has(spec.blockId as string)),
+  );
+  const hitsById = new Map(value.hitsById);
+  for (const [id, hit] of value.hitsById) if (indexByBlockId.has(hit.blockId)) hitsById.delete(id);
+  for (const hit of clickable) hitsById.set(hit.id, hit);
+  return { decoSet: mapped.remove(stale).add(doc, decos), hitsById, crossBlock: false };
 }
 
 /**
@@ -210,10 +317,12 @@ export const AnnotationLayer = Extension.create<AnnotationLayerOptions>({
         state: {
           init: (_config, state) => build(state.doc, getContext()),
           apply(tr, value, _oldState, newState) {
-            if (tr.docChanged || tr.getMeta(annotationLayerKey)) {
-              return build(newState.doc, getContext());
-            }
-            return value;
+            if (tr.getMeta(annotationLayerKey)) return build(newState.doc, getContext());
+            if (!tr.docChanged) return value;
+            const ctx = getContext();
+            if (!ctx) return EMPTY;
+            const touches = inlineEditTouches(tr);
+            return (touches && update(tr, value, ctx, touches)) ?? build(newState.doc, ctx);
           },
         },
         props: {
