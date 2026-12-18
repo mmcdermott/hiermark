@@ -1,6 +1,6 @@
 import { Extension } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 
 import {
@@ -8,7 +8,8 @@ import {
   LIST_CONTAINER_TYPES,
   TEXT_AND_RECURSE_TYPES,
 } from "../snapshot/blockTreePolicy";
-import { surfaceSnapshotFromDoc } from "../snapshot/getHiermarkSurfaceSnapshot";
+import { blockTextOf, surfaceSnapshotFromDoc } from "../snapshot/getHiermarkSurfaceSnapshot";
+import { previewOf } from "../snapshot/projectBlockTree";
 import type {
   HiermarkAnnotationHit,
   HiermarkAnnotationRegistry,
@@ -16,7 +17,7 @@ import type {
   HiermarkSurfaceId,
   HiermarkSurfaceSnapshot,
 } from "../types";
-import { inlineEditTouches, type InlineEditTouch } from "../extensions/inline-edit";
+import { diffDocs } from "../extensions/doc-diff";
 import { recognizeAnnotations } from "./recognize";
 
 export interface AnnotationLayerContext<Ctx = unknown> {
@@ -36,9 +37,45 @@ export interface AnnotationLayerContext<Ctx = unknown> {
 
 interface AnnotationPluginValue {
   decoSet: DecorationSet;
-  hitsById: Map<string, HiermarkAnnotationHit>;
+  /** The hits that open a popover, by id (read from the decorations on demand). */
+  readonly hitsById: Map<string, HiermarkAnnotationHit>;
   /** A recognizer emitted a hit for another block: updates must be full rebuilds. */
   crossBlock: boolean;
+  /**
+   * The block snapshots of the last full projection. Their STRUCTURE (parent,
+   * children, order, depth) stays current across text edits, which is what
+   * lets a text edit hand a recognizer its block without projecting the whole
+   * document again; their text fields are refreshed from the node when used.
+   */
+  blocks: Record<string, HiermarkBlockSnapshot>;
+}
+
+/**
+ * A plugin value. `hitsById` is derived from the decorations (each carries its
+ * clickable hit in its spec) the first time it is read — on a click — so an
+ * edit never copies a map with an entry per annotation in the document.
+ */
+function valueOf(
+  decoSet: DecorationSet,
+  crossBlock: boolean,
+  blocks: Record<string, HiermarkBlockSnapshot>,
+): AnnotationPluginValue {
+  let hits: Map<string, HiermarkAnnotationHit> | undefined;
+  return {
+    decoSet,
+    crossBlock,
+    blocks,
+    get hitsById() {
+      if (!hits) {
+        hits = new Map();
+        for (const d of decoSet.find(undefined, undefined, (spec) => !!spec.hit)) {
+          const hit = d.spec.hit as HiermarkAnnotationHit;
+          hits.set(hit.id, hit);
+        }
+      }
+      return hits;
+    },
+  };
 }
 
 export interface AnnotationLayerOptions {
@@ -115,18 +152,15 @@ function chipEl(hit: HiermarkAnnotationHit): HTMLElement {
   return span;
 }
 
-const EMPTY: AnnotationPluginValue = {
-  decoSet: DecorationSet.empty,
-  hitsById: new Map(),
-  crossBlock: false,
-};
+const EMPTY = valueOf(DecorationSet.empty, false, {});
 
 /**
  * Recognize over `blocks` and turn the accepted hits into decorations. Shared
- * by the full build (every block) and the incremental update (the blocks an
- * inline edit touched), so both produce exactly the same decorations for a
+ * by the full build (every block) and the incremental update (the blocks a
+ * change can affect), so both produce exactly the same decorations for a
  * given block. Each decoration's spec carries its `blockId`, which is how the
- * incremental path finds a block's stale decorations.
+ * incremental path finds a block's stale decorations, and its `hit` when the
+ * hit is clickable.
  *
  * `crossBlock` reports a recognizer that emitted a hit for a block other than
  * the one it was given: such a registry cannot be updated block by block.
@@ -135,7 +169,7 @@ function annotate(
   ctx: AnnotationLayerContext,
   blocks: HiermarkBlockSnapshot[],
   indexByBlockId: Map<string, BlockTextIndex>,
-): { decos: Decoration[]; clickable: HiermarkAnnotationHit[]; crossBlock: boolean } {
+): { decos: Decoration[]; crossBlock: boolean } {
   let crossBlock = false;
   const registry: AnnotationLayerContext["registry"] = {
     types: ctx.registry.types.map((type) => ({
@@ -163,14 +197,14 @@ function annotate(
 
   const placementOf = new Map(ctx.registry.types.map((t) => [t.name, t]));
   const decos: Decoration[] = [];
-  const clickable: HiermarkAnnotationHit[] = [];
 
   for (const hit of hits) {
     const type = placementOf.get(hit.type);
     const placement = type?.placement ?? "inline";
     const index = indexByBlockId.get(hit.blockId);
     if (!index) continue;
-    if (type?.render) clickable.push(hit); // clickable → opens a popover
+    // A hit with a render component is clickable: it opens a popover.
+    const spec = { blockId: hit.blockId, ...(type?.render ? { hit } : {}) };
 
     if (
       (placement === "inline" || placement === "decoration" || placement === "popover") &&
@@ -194,7 +228,7 @@ function annotate(
             "data-annotation-type": hit.type,
             "data-annotation-id": hit.id,
           },
-          { blockId: hit.blockId },
+          spec,
         ),
       );
     } else if (placement === "block-chip" || placement === "gutter") {
@@ -204,13 +238,13 @@ function annotate(
           side: 1,
           key: `anno-${hit.id}`,
           ignoreSelection: true,
-          blockId: hit.blockId,
+          ...spec,
         }),
       );
     }
   }
 
-  return { decos, clickable, crossBlock };
+  return { decos, crossBlock };
 }
 
 function snapshotOf(doc: PMNode, ctx: AnnotationLayerContext): HiermarkSurfaceSnapshot {
@@ -219,80 +253,117 @@ function snapshotOf(doc: PMNode, ctx: AnnotationLayerContext): HiermarkSurfaceSn
     : surfaceSnapshotFromDoc(doc, { surfaceId: ctx.surfaceId, rootBlockId: ctx.rootBlockId });
 }
 
+function indexBlock(
+  index: Map<string, BlockTextIndex>,
+  node: PMNode,
+  pos: number,
+  parent: PMNode | null,
+) {
+  const id =
+    (isHiermarkBlockNode(node, parent) && (node.attrs?.dataBlockId as string | null)) || null;
+  if (id) index.set(id, buildBlockTextIndex(node, pos));
+  return id;
+}
+
 function build(doc: PMNode, ctx: AnnotationLayerContext | null): AnnotationPluginValue {
   if (!ctx) return EMPTY;
   const snapshot = snapshotOf(doc, ctx);
 
   const indexByBlockId = new Map<string, BlockTextIndex>();
   doc.descendants((node, pos, parent) => {
-    if (!isHiermarkBlockNode(node, parent)) return;
-    const id = (node.attrs?.dataBlockId as string | null) ?? null;
-    if (!id) return;
-    indexByBlockId.set(id, buildBlockTextIndex(node, pos));
+    indexBlock(indexByBlockId, node, pos, parent);
   });
 
   const blocks: HiermarkBlockSnapshot[] = snapshot.blockOrder
     .map((id) => snapshot.blocks[id]!)
     .filter((b) => b.id !== snapshot.rootBlockId);
 
-  const { decos, clickable, crossBlock } = annotate(ctx, blocks, indexByBlockId);
-  return {
-    decoSet: DecorationSet.create(doc, decos),
-    hitsById: new Map(clickable.map((hit) => [hit.id, hit])),
-    crossBlock,
-  };
+  const { decos, crossBlock } = annotate(ctx, blocks, indexByBlockId);
+  return valueOf(DecorationSet.create(doc, decos), crossBlock, snapshot.blocks);
+}
+
+/** Whether two snapshots of one block place it identically in the tree. */
+function sameStructure(a: HiermarkBlockSnapshot, b: HiermarkBlockSnapshot): boolean {
+  return (
+    a.parentId === b.parentId &&
+    a.order === b.order &&
+    a.depth === b.depth &&
+    a.childIds.length === b.childIds.length &&
+    a.childIds.every((id, i) => id === b.childIds[i])
+  );
 }
 
 /**
- * Update after an inline edit (see {@link inlineEditTouches}): the block
- * structure is unchanged, so every other block's decorations only move, and
- * recognition re-runs for just the blocks whose text the edit is part of — the
- * touched textblock's enclosing blocks. Returns null when that cannot be done
- * safely (the caller then rebuilds in full).
+ * Update after a document change, recognizing again only where the result can
+ * differ (see {@link diffDocs}); every other block's decorations are mapped.
+ * A block is recognized again when
+ *
+ *  - it is in the changed range, or contains it (a list item, quote or table
+ *    around the edited paragraph: the paragraph is part of its text), or
+ *  - the change moved it in the block tree — a recognizer is handed the
+ *    block's snapshot, whose parent, children, order and depth it may read. An
+ *    inserted block renumbers the siblings after it, for example. A text edit
+ *    moves nothing, so this (and the projection it needs) is skipped for it.
+ *
+ * Returns null when a full rebuild is the better or the only correct answer.
  */
 function update(
-  tr: Transaction,
   value: AnnotationPluginValue,
+  before: PMNode,
+  doc: PMNode,
   ctx: AnnotationLayerContext,
-  touches: InlineEditTouch[],
 ): AnnotationPluginValue | null {
+  const diff = diffDocs(before, doc);
+  if (!diff) return value;
   if (value.crossBlock) return null;
-  const doc = tr.doc;
-  const mapped = value.decoSet.map(tr.mapping, doc);
-  if (!touches.length) return { ...value, decoSet: mapped }; // marks only: text unchanged
 
-  // Every block whose text includes a touched textblock: its ancestors that
-  // are blocks (a paragraph in a list item in a quote affects item and quote).
   const indexByBlockId = new Map<string, BlockTextIndex>();
-  const ranges: { from: number; to: number }[] = [];
-  for (const touch of touches) {
-    const $pos = doc.resolve(touch.pos);
-    for (let depth = $pos.depth; depth > 0; depth--) {
-      const node = $pos.node(depth);
-      if (!isHiermarkBlockNode(node, $pos.node(depth - 1))) continue;
-      const id = (node.attrs?.dataBlockId as string | null) ?? null;
-      if (!id || indexByBlockId.has(id)) continue;
-      const pos = $pos.before(depth);
-      indexByBlockId.set(id, buildBlockTextIndex(node, pos));
-      ranges.push({ from: pos, to: pos + node.nodeSize });
+  const nodes = new Map<string, PMNode>();
+  // Blocks to recognize again that lie outside the range: their decorations
+  // were not dropped by the mapping and are removed by block id.
+  const outside: { id: string; from: number; to: number }[] = [];
+  const visit = (node: PMNode, pos: number, parent: PMNode | null, only?: Set<string>) => {
+    const id = (node.attrs?.dataBlockId as string | null) ?? null;
+    if (only && !(id && only.has(id))) return;
+    if (!indexBlock(indexByBlockId, node, pos, parent)) return;
+    nodes.set(id!, node);
+    if (pos < diff.from || only) outside.push({ id: id!, from: pos, to: pos + node.nodeSize });
+  };
+  doc.nodesBetween(diff.from, diff.newTo, (node, pos, parent) => visit(node, pos, parent));
+
+  let blocks = value.blocks;
+  const again: HiermarkBlockSnapshot[] = [];
+  if (diff.text) {
+    for (const [id, node] of nodes) {
+      const base = blocks[id];
+      if (!base) return null;
+      const { text, isEmpty } = blockTextOf(node);
+      again.push({ ...base, textPreview: previewOf(text), isEmpty });
+    }
+  } else {
+    blocks = snapshotOf(doc, ctx).blocks;
+    const moved = new Set<string>();
+    for (const id in blocks) {
+      const was = value.blocks[id];
+      if (!nodes.has(id) && was && !sameStructure(was, blocks[id]!)) moved.add(id);
+    }
+    // Most of the document moved (a flat document renumbers every later
+    // sibling): one rebuild is cheaper than that many removals and additions.
+    if ((moved.size + nodes.size) * 2 > Object.keys(blocks).length) return null;
+    if (moved.size) doc.descendants((node, pos, parent) => visit(node, pos, parent, moved));
+    for (const id of nodes.keys()) {
+      const block = blocks[id];
+      if (block) again.push(block);
     }
   }
-  if (!indexByBlockId.size) return { ...value, decoSet: mapped };
 
-  const snapshot = snapshotOf(doc, ctx);
-  const blocks = [...indexByBlockId.keys()]
-    .map((id) => snapshot.blocks[id])
-    .filter((b): b is HiermarkBlockSnapshot => !!b);
-  const { decos, clickable, crossBlock } = annotate(ctx, blocks, indexByBlockId);
+  const { decos, crossBlock } = annotate(ctx, again, indexByBlockId);
   if (crossBlock) return null;
-
-  const stale = ranges.flatMap(({ from, to }) =>
-    mapped.find(from, to, (spec) => indexByBlockId.has(spec.blockId as string)),
+  const mapped = value.decoSet.map(diff.mapping, doc);
+  const stale = outside.flatMap(({ id, from, to }) =>
+    mapped.find(from, to, (spec) => spec.blockId === id),
   );
-  const hitsById = new Map(value.hitsById);
-  for (const [id, hit] of value.hitsById) if (indexByBlockId.has(hit.blockId)) hitsById.delete(id);
-  for (const hit of clickable) hitsById.set(hit.id, hit);
-  return { decoSet: mapped.remove(stale).add(doc, decos), hitsById, crossBlock: false };
+  return valueOf(mapped.remove(stale).add(doc, decos), false, blocks);
 }
 
 /**
@@ -321,8 +392,7 @@ export const AnnotationLayer = Extension.create<AnnotationLayerOptions>({
             if (!tr.docChanged) return value;
             const ctx = getContext();
             if (!ctx) return EMPTY;
-            const touches = inlineEditTouches(tr);
-            return (touches && update(tr, value, ctx, touches)) ?? build(newState.doc, ctx);
+            return update(value, tr.before, newState.doc, ctx) ?? build(newState.doc, ctx);
           },
         },
         props: {

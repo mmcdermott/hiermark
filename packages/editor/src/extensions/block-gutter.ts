@@ -1,7 +1,7 @@
 import { Extension } from "@tiptap/core";
-import type { Node as PMNode } from "@tiptap/pm/model";
+import { DOMSerializer, type Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
-import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import { Decoration, DecorationSet, type NodeViewConstructor } from "@tiptap/pm/view";
 
 import {
   branchModeFromSet,
@@ -14,7 +14,7 @@ import type {
   HiermarkBranchPolicy,
   HiermarkSurfaceSnapshot,
 } from "../types";
-import { emptinessChanged, inlineEditTouches } from "./inline-edit";
+import { diffDocs } from "./doc-diff";
 
 /** One block's gutter overlay; React renders the branch button + child chips into `container`. */
 export interface GutterEntry {
@@ -55,18 +55,84 @@ interface GutterState {
   entries: GutterEntry[];
 }
 
-function build(
-  doc: PMNode,
-  getContext: () => BlockGutterContext | null,
+/**
+ * Block types whose `hiermark-block` class is set by a node view (see
+ * `blockClassViews`) instead of a node decoration. A node decoration on every
+ * top-level block is what made each keystroke cost grow with the document:
+ * ProseMirror re-validates each one against the parent's child list whenever
+ * the set is mapped, and re-scans all of them for every child it draws.
+ * The other block types already have a node view of their own (code block,
+ * task item, table) and keep the decoration; there are few of them at the top
+ * level.
+ */
+const VIEW_CLASSED = ["paragraph", "heading", "blockquote", "listItem"];
+
+const idOf = (node: PMNode): string | null => (node.attrs?.dataBlockId as string | null) ?? null;
+
+function containerFor(containers: Map<string, HTMLElement>, id: string, root = false) {
+  // A stable overlay container per block (PM reuses it across rebuilds via the
+  // decoration key), into which React portals the affordances.
+  let el = containers.get(id);
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "hiermark-block-gutter" + (root ? " hiermark-root-gutter" : "");
+    el.contentEditable = "false";
+    // Distinct from the block node's own `data-block-id` so DOM queries for
+    // block ids don't double-count the gutter overlay.
+    el.setAttribute("data-hiermark-gutter-for", id);
+    containers.set(id, el);
+  }
+  return el;
+}
+
+const widget = (pos: number, id: string, el: HTMLElement, root = false): Decoration =>
+  Decoration.widget(pos, el, {
+    side: -1,
+    key: `gutter-${id}`,
+    ignoreSelection: true,
+    ...(root ? { root } : {}),
+  });
+
+/** The decorations of one block: its overlay widget and, if it needs one, a class decoration. */
+function decorate(
+  out: Decoration[],
+  node: PMNode,
+  pos: number,
+  parent: PMNode | null,
+  ctx: BlockGutterContext | null,
   containers: Map<string, HTMLElement>,
-): GutterState {
-  const ctx = getContext();
-  const decos: Decoration[] = [];
+  viewClassed: ReadonlySet<string>,
+): void {
+  if (!isHiermarkBlockNode(node, parent)) return;
+  const blockId = idOf(node);
+  if (!blockId) return;
+  const classes = viewClassed.has(node.type.name) ? [] : ["hiermark-block"];
+  if (ctx && blockId === ctx.activeBlockId) classes.push("hiermark-block-active");
+  if (ctx?.highlightedBlockIds?.has(blockId)) classes.push("hiermark-block-highlighted");
+  if (classes.length) {
+    out.push(Decoration.node(pos, pos + node.nodeSize, { class: classes.join(" ") }));
+  }
+  out.push(widget(pos + 1, blockId, containerFor(containers, blockId)));
+}
+
+/**
+ * The gutter entries React renders (one per block, with its branch mode) and
+ * whether the document itself carries an affordance. Branch modes are a
+ * whole-tree decision, so this visits every block; it runs when blocks were
+ * added, removed or changed kind, when one became empty or stopped being
+ * empty, and when the host's context changed — not while typing.
+ */
+function scan(
+  doc: PMNode,
+  ctx: BlockGutterContext | null,
+  containers: Map<string, HTMLElement>,
+): { entries: GutterEntry[]; root: Decoration | null } {
   const entries: GutterEntry[] = [];
   const live = new Set<string>();
+  let root: Decoration | null = null;
 
   // Resolve branchability from the snapshot (it has arity/depth the live PM node
-  // lacks). Built once per rebuild; rebuilds only run on doc change / meta.
+  // lacks).
   const snapshot = ctx && ctx.editable ? ctx.computeSnapshot(doc) : null;
   // Branch-point set computed once for the whole tree (bubble-up needs it).
   const branchesOff = ctx?.branchPolicy === "off";
@@ -74,86 +140,144 @@ function build(
     snapshot && ctx && !branchesOff
       ? computeBranchPointSet(snapshot, ctx.branchPolicy)
       : new Set<HiermarkBlockId>();
-
-  doc.descendants((node, pos, parent) => {
-    if (!isHiermarkBlockNode(node, parent)) return;
-    const blockId = (node.attrs?.dataBlockId as string | null) ?? null;
-    if (!blockId) return;
-
-    const classes = ["hiermark-block"];
-    if (ctx && blockId === ctx.activeBlockId) classes.push("hiermark-block-active");
-    if (ctx?.highlightedBlockIds?.has(blockId)) classes.push("hiermark-block-highlighted");
-    decos.push(Decoration.node(pos, pos + node.nodeSize, { class: classes.join(" ") }));
-
-    // A stable overlay container per block (PM reuses it across rebuilds via the
-    // decoration key), into which React portals the affordances.
-    let el = containers.get(blockId);
-    if (!el) {
-      el = document.createElement("div");
-      el.className = "hiermark-block-gutter";
-      el.contentEditable = "false";
-      // Distinct from the block node's own `data-block-id` so DOM queries for
-      // block ids don't double-count the gutter overlay.
-      el.setAttribute("data-hiermark-gutter-for", blockId);
-      containers.set(blockId, el);
-    }
-    live.add(blockId);
-
+  const modeOf = (blockId: string): HiermarkBranchMode => {
     const block = snapshot?.blocks[blockId];
-    const mode: HiermarkBranchMode =
-      ctx && snapshot && block && !branchesOff
-        ? branchModeFromSet(block, branchPoints, {
-            existingChildCount: ctx.branchChildCounts[blockId] ?? 0,
-          })
-        : "none";
-    entries.push({ blockId, blockType: node.type.name, mode, container: el });
-    decos.push(
-      Decoration.widget(pos + 1, el, {
-        side: -1,
-        key: `gutter-${blockId}`,
-        ignoreSelection: true,
-      }),
-    );
+    return ctx && block && !branchesOff
+      ? branchModeFromSet(block, branchPoints, {
+          existingChildCount: ctx.branchChildCounts[blockId] ?? 0,
+        })
+      : "none";
+  };
+
+  doc.descendants((node, _pos, parent) => {
+    if (!isHiermarkBlockNode(node, parent)) return;
+    const blockId = idOf(node);
+    if (!blockId) return;
+    live.add(blockId);
+    entries.push({
+      blockId,
+      blockType: node.type.name,
+      mode: modeOf(blockId),
+      container: containerFor(containers, blockId),
+    });
   });
 
   // Document-level affordance: the bubble-up policy can land the only branch
   // point on the whole document (the synthetic root), which has no block node —
-  // so render it as a widget at the very top of the doc.
-  if (snapshot && ctx && !branchesOff && ctx.editable) {
+  // so render it as a widget at the very top of the doc. Under every policy
+  // the root's mode depends on the context alone, never on the content.
+  if (snapshot) {
     const rootId = snapshot.rootBlockId;
-    const rootBlock = snapshot.blocks[rootId];
-    const rootMode = rootBlock
-      ? branchModeFromSet(rootBlock, branchPoints, {
-          existingChildCount: ctx.branchChildCounts[rootId] ?? 0,
-        })
-      : "none";
-    if (rootMode !== "none") {
-      let el = containers.get(rootId);
-      if (!el) {
-        el = document.createElement("div");
-        el.className = "hiermark-block-gutter hiermark-root-gutter";
-        el.contentEditable = "false";
-        el.setAttribute("data-hiermark-gutter-for", rootId);
-        containers.set(rootId, el);
-      }
+    const mode = modeOf(rootId);
+    if (mode !== "none") {
+      const el = containerFor(containers, rootId, true);
       live.add(rootId);
-      entries.push({ blockId: rootId, blockType: "root", mode: rootMode, container: el });
-      decos.push(
-        Decoration.widget(0, el, { side: -1, key: `gutter-${rootId}`, ignoreSelection: true }),
-      );
+      entries.push({ blockId: rootId, blockType: "root", mode, container: el });
+      root = widget(0, rootId, el, true);
     }
   }
 
   for (const key of [...containers.keys()]) {
     if (!live.has(key)) containers.delete(key);
   }
+  return { entries, root };
+}
 
+function build(
+  doc: PMNode,
+  getContext: () => BlockGutterContext | null,
+  containers: Map<string, HTMLElement>,
+  viewClassed: ReadonlySet<string>,
+): GutterState {
+  const ctx = getContext();
+  const { entries, root } = scan(doc, ctx, containers);
+  const decos: Decoration[] = root ? [root] : [];
+  doc.descendants((node, pos, parent) =>
+    decorate(decos, node, pos, parent, ctx, containers, viewClassed),
+  );
   return { decoSet: DecorationSet.create(doc, decos), entries };
 }
 
+/** Whether a textblock's emptiness (by either of the snapshot's two measures) changed. */
+function emptinessChanged(before: PMNode, after: PMNode): boolean {
+  return (
+    (before.content.size === 0) !== (after.content.size === 0) ||
+    (before.textContent.trim() === "") !== (after.textContent.trim() === "")
+  );
+}
+
 /**
- * Hosts a per-block gutter overlay (`.hiermark-block-gutter`) and a `.hiermark-block`
- * node decoration. The overlay containers are stable across rebuilds; React
+ * Update after a document change, decorating only the changed range again
+ * (see {@link diffDocs}): every other block's decorations are mapped.
+ */
+function update(
+  value: GutterState,
+  before: PMNode,
+  doc: PMNode,
+  getContext: () => BlockGutterContext | null,
+  containers: Map<string, HTMLElement>,
+  viewClassed: ReadonlySet<string>,
+): GutterState {
+  const diff = diffDocs(before, doc);
+  if (!diff) return value;
+  const ctx = getContext();
+  let decoSet = value.decoSet.map(diff.mapping, doc);
+  if (diff.text) {
+    // Typing leaves the block set, order and ids alone. Branch modes (and with
+    // them the document-level affordance) can still change — for the built-in
+    // policies only when a block becomes empty or stops being empty; a host
+    // policy FUNCTION may read the text.
+    const modesMayChange =
+      typeof ctx?.branchPolicy === "function" ||
+      emptinessChanged(diff.text.before, diff.text.after);
+    if (!modesMayChange) return { decoSet, entries: value.entries };
+  } else {
+    const decos: Decoration[] = [];
+    doc.nodesBetween(diff.from, diff.newTo, (node, pos, parent) => {
+      if (pos >= diff.from) decorate(decos, node, pos, parent, ctx, containers, viewClassed);
+    });
+    decoSet = decoSet.add(doc, decos);
+  }
+  // The document-level widget sits at position 0 and is mapped like the rest:
+  // whether there is one is the policy's and the host's decision (see `scan`),
+  // so no document change adds or removes it.
+  return { decoSet, entries: scan(doc, ctx, containers).entries };
+}
+
+/**
+ * Node views that render a block exactly as its schema does and add the
+ * `hiermark-block` class, for {@link VIEW_CLASSED}. They define nothing else,
+ * so ProseMirror treats the node as it would without a view (it is redrawn
+ * when its attributes change, which is also when its id can change).
+ */
+function blockClassViews(): Record<string, NodeViewConstructor> {
+  // A paragraph is a block only at the top level. Views are created in
+  // document order, so a cursor over the top-level nodes answers that without
+  // resolving each position from the start of the document.
+  let at: { doc: PMNode; index: number; pos: number } | null = null;
+  const topLevel = (doc: PMNode, pos: number | undefined): boolean => {
+    if (pos == null) return false;
+    if (!at || at.doc !== doc || at.pos > pos) at = { doc, index: 0, pos: 0 };
+    while (at.index < doc.childCount && at.pos < pos) at.pos += doc.child(at.index++).nodeSize;
+    return at.pos === pos && at.index < doc.childCount;
+  };
+  const view: NodeViewConstructor = (node, editorView, getPos) => {
+    const { dom, contentDOM } = DOMSerializer.renderSpec(document, node.type.spec.toDOM!(node));
+    if (
+      idOf(node) &&
+      (node.type.name !== "paragraph" || topLevel(editorView.state.doc, getPos()))
+    ) {
+      (dom as HTMLElement).classList.add("hiermark-block");
+    }
+    return contentDOM ? { dom, contentDOM } : { dom };
+  };
+  return Object.fromEntries(VIEW_CLASSED.map((type) => [type, view]));
+}
+
+/**
+ * Hosts a per-block gutter overlay (`.hiermark-block-gutter`) and puts the
+ * `hiermark-block` class on every block (through a node view where it can,
+ * a node decoration otherwise). The overlay containers are stable across rebuilds; React
  * (in `HiermarkEditor`) portals the branch button and child chips into them, so the
  * affordances are fully customizable via `HiermarkEditorSlots`. Entries are pushed to
  * the host through `getContext().onGutter` only when the block set / branchable
@@ -169,47 +293,58 @@ export const BlockGutter = Extension.create<BlockGutterOptions>({
   addProseMirrorPlugins() {
     const getContext = this.options.getContext;
     const containers = new Map<string, HTMLElement>();
+    const nodeViews = blockClassViews();
+    // The types whose class really does come from our node view. Another
+    // extension's node view for one of them takes precedence over a plugin's;
+    // such a type goes back to the class decoration (checked once the view exists).
+    const viewClassed = new Set(VIEW_CLASSED);
+    let lastEntries: GutterEntry[] | null = null;
     let lastSig: string | null = null;
 
     return [
       new Plugin<GutterState>({
         key: blockGutterKey,
         state: {
-          init: (_config, state) => build(state.doc, getContext, containers),
+          init: (_config, state) => build(state.doc, getContext, containers, viewClassed),
           apply(tr, value, _oldState, newState) {
-            if (tr.getMeta(blockGutterKey)) return build(newState.doc, getContext, containers);
+            if (tr.getMeta(blockGutterKey)) {
+              return build(newState.doc, getContext, containers, viewClassed);
+            }
             if (!tr.docChanged) return value;
-            const touches = inlineEditTouches(tr);
-            if (!touches) return build(newState.doc, getContext, containers);
-            // An inline edit leaves the block set, order and ids alone, so
-            // every decoration only moves. Branch modes (and with them the
-            // document-level affordance) can still change — for the built-in
-            // policies only when a block becomes empty or stops being empty;
-            // a host policy FUNCTION may read the text. Both rebuild in full.
-            const ctx = getContext();
-            const modesMayChange =
-              typeof ctx?.branchPolicy === "function" ||
-              touches.some((t) => emptinessChanged(t.before, newState.doc.resolve(t.pos).parent));
-            if (modesMayChange) return build(newState.doc, getContext, containers);
-            return { decoSet: value.decoSet.map(tr.mapping, tr.doc), entries: value.entries };
+            return update(value, tr.before, newState.doc, getContext, containers, viewClassed);
           },
         },
         props: {
+          nodeViews,
           decorations(state) {
             return blockGutterKey.getState(state)?.decoSet ?? DecorationSet.empty;
           },
         },
-        view: () => ({
-          update(view) {
-            const st = blockGutterKey.getState(view.state);
-            if (!st) return;
-            const sig = st.entries.map((e) => `${e.blockId}:${e.mode}`).join(",");
-            if (sig !== lastSig) {
-              lastSig = sig;
-              getContext()?.onGutter(st.entries);
-            }
-          },
-        }),
+        view: (editorView) => {
+          const lost = VIEW_CLASSED.filter(
+            (type) => editorView.someProp("nodeViews", (v) => v[type]) !== nodeViews[type],
+          );
+          lost.forEach((type) => viewClassed.delete(type));
+          if (lost.length) {
+            queueMicrotask(() => {
+              if (!editorView.isDestroyed) {
+                editorView.dispatch(editorView.state.tr.setMeta(blockGutterKey, true));
+              }
+            });
+          }
+          return {
+            update(view) {
+              const st = blockGutterKey.getState(view.state);
+              if (!st || st.entries === lastEntries) return;
+              lastEntries = st.entries;
+              const sig = st.entries.map((e) => `${e.blockId}:${e.mode}`).join(",");
+              if (sig !== lastSig) {
+                lastSig = sig;
+                getContext()?.onGutter(st.entries);
+              }
+            },
+          };
+        },
       }),
     ];
   },

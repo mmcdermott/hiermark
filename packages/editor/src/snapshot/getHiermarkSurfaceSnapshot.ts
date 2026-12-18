@@ -29,6 +29,17 @@ function directItemText(node: PMNode): string {
 }
 
 /**
+ * A block node's text and emptiness as the snapshot reports them: an item or
+ * quote by its direct (non-nested-list) children, a paragraph empty only when
+ * it has no content at all.
+ */
+export function blockTextOf(node: PMNode): { text: string; isEmpty: boolean } {
+  const type = node.type.name;
+  const text = TEXT_AND_RECURSE_TYPES.has(type) ? directItemText(node) : node.textContent;
+  return { text, isEmpty: type === "paragraph" ? node.content.size === 0 : text.trim() === "" };
+}
+
+/**
  * Build a tree-shaped {@link HiermarkSurfaceSnapshot} directly from the ProseMirror
  * document (spec §5.10) — never by serializing to markdown. List/task items
  * keep their literal nesting; top-level flow blocks are organized by projected
@@ -57,57 +68,31 @@ export function surfaceSnapshotFromDoc(
   const walk = (node: PMNode, itemAncestorId: HiermarkBlockId | null) => {
     node.forEach((child) => {
       const type = child.type.name;
-      if (TEXT_AND_RECURSE_TYPES.has(type)) {
-        // listItem / taskItem / blockquote: their direct paragraphs are this
-        // block's text; recurse to surface nested lists as child blocks.
+      const push = (literalParentId: HiermarkBlockId | null): HiermarkBlockId => {
         const id = idOf(child);
-        const text = directItemText(child);
         metas.push({
           id,
           type,
-          headingLevel: null,
-          text,
-          isEmpty: text.trim() === "",
-          literalParentId: itemAncestorId,
+          headingLevel:
+            type === "heading" ? ((child.attrs?.level as number | undefined) ?? 1) : null,
+          ...blockTextOf(child),
+          literalParentId,
           ...attrsOf(child),
         });
-        walk(child, id);
+        return id;
+      };
+      if (TEXT_AND_RECURSE_TYPES.has(type)) {
+        // listItem / taskItem / blockquote: their direct paragraphs are this
+        // block's text; recurse to surface nested lists as child blocks.
+        walk(child, push(itemAncestorId));
       } else if (LIST_CONTAINER_TYPES.has(type)) {
         walk(child, itemAncestorId); // not a block; keep the ancestor
-      } else if (type === "heading") {
-        metas.push({
-          id: idOf(child),
-          type,
-          headingLevel: (child.attrs?.level as number | undefined) ?? 1,
-          text: child.textContent,
-          isEmpty: child.textContent.trim() === "",
-          literalParentId: itemAncestorId,
-          ...attrsOf(child),
-        });
-      } else if (LEAF_CONTAINER_TYPES.has(type)) {
-        metas.push({
-          id: idOf(child),
-          type,
-          headingLevel: null,
-          text: child.textContent,
-          isEmpty: child.textContent.trim() === "",
-          literalParentId: itemAncestorId,
-          ...attrsOf(child),
-        });
+      } else if (type === "heading" || LEAF_CONTAINER_TYPES.has(type)) {
+        push(itemAncestorId);
       } else if (type === "paragraph") {
         // A paragraph is a block only at the top level; a paragraph nested in an
         // item/blockquote is that block's text, already accounted for.
-        if (itemAncestorId == null && blockTypes.has("paragraph")) {
-          metas.push({
-            id: idOf(child),
-            type,
-            headingLevel: null,
-            text: child.textContent,
-            isEmpty: child.content.size === 0,
-            literalParentId: null,
-            ...attrsOf(child),
-          });
-        }
+        if (itemAncestorId == null && blockTypes.has("paragraph")) push(null);
       } else if (child.childCount > 0) {
         walk(child, itemAncestorId);
       }
