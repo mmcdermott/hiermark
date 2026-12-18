@@ -14,6 +14,25 @@ export interface BlockIdOptions {
   types: string[];
   /** Id generator; defaults to `blk_<nanoid>`. */
   generate: () => string;
+  /**
+   * Return true to hold back the mount-time stamp. Set under collaboration
+   * while the shared document is still empty: stamping the editor's
+   * placeholder paragraph would *create* that paragraph in the shared document
+   * — a blank line per client that opened it, ahead of whatever content then
+   * arrives. The stamp runs with the first local edit instead.
+   */
+  deferInitialStamp?: () => boolean;
+}
+
+interface BlockIdStorage {
+  /** A deferred mount-time stamp is owed; the next local edit pays it. */
+  pendingStamp: boolean;
+}
+
+/** Whether a transaction came in through the Yjs binding from somewhere else. */
+function isRemoteTransaction(tr: Transaction): boolean {
+  const meta = tr.getMeta("y-sync$") as { isChangeOrigin?: boolean } | undefined;
+  return !!meta?.isChangeOrigin;
 }
 
 interface IdOccurrence {
@@ -254,6 +273,12 @@ export function ensureBlockIds(editor: Editor): boolean {
   const ext = editor.extensionManager.extensions.find((e) => e.name === "hiermarkBlockId");
   if (!ext) return false;
   const options = ext.options as BlockIdOptions;
+  const storage = ext.storage as BlockIdStorage;
+  if (options.deferInitialStamp?.()) {
+    storage.pendingStamp = true;
+    return false;
+  }
+  storage.pendingStamp = false;
   const tr = editor.state.tr;
   if (!assignBlockIds(editor.state.doc, tr, new Set(options.types), options.generate)) return false;
   tr.setMeta("addToHistory", false);
@@ -278,7 +303,7 @@ export function ensureBlockIds(editor: Editor): boolean {
  *    the first snapshot/branch;
  *  - ids are immutable and never remapped after the host persists them.
  */
-export const BlockId = Extension.create<BlockIdOptions>({
+export const BlockId = Extension.create<BlockIdOptions, BlockIdStorage>({
   name: "hiermarkBlockId",
 
   addOptions() {
@@ -286,6 +311,10 @@ export const BlockId = Extension.create<BlockIdOptions>({
       types: [...DEFAULT_HIERMARK_BLOCK_TYPES],
       generate: generateBlockId,
     };
+  },
+
+  addStorage() {
+    return { pendingStamp: false };
   },
 
   onCreate() {
@@ -312,11 +341,26 @@ export const BlockId = Extension.create<BlockIdOptions>({
   addProseMirrorPlugins() {
     const types = new Set(this.options.types);
     const generate = this.options.generate;
+    const storage = this.storage;
+    const deferInitialStamp = this.options.deferInitialStamp;
     return [
       new Plugin({
         key: new PluginKey("hiermarkBlockId"),
         appendTransaction(transactions, _oldState, newState) {
           if (!transactions.some((t) => t.docChanged)) return null;
+          const local = transactions.some((t) => t.docChanged && !isRemoteTransaction(t));
+          // The binding rendering an EMPTY shared document produces the
+          // editor's placeholder paragraph; stamping it would write it back.
+          if (!local && deferInitialStamp?.()) {
+            storage.pendingStamp = true;
+            return null;
+          }
+          // A deferred mount-time stamp rides along with the first local edit.
+          if (storage.pendingStamp && local) {
+            storage.pendingStamp = false;
+            const tr = newState.tr;
+            return assignBlockIds(newState.doc, tr, types, generate) ? tr : null;
+          }
           // The full-doc dedup walk is only needed when a transaction inserted
           // block-level content — a split, paste, drop, or undo can create a
           // missing or duplicate id. Plain text edits never do, so we skip the

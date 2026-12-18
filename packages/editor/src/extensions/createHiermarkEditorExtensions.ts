@@ -8,6 +8,9 @@ import { Image } from "@tiptap/extension-image";
 import { Collaboration } from "@tiptap/extension-collaboration";
 import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 
+import type * as Y from "yjs";
+
+import { HIERMARK_COLLAB_FIELD } from "../collab/seed";
 import { BlockId } from "./block-id";
 import { HiermarkMarkdown } from "./markdown";
 import { HiermarkHtmlBlock, HiermarkHtmlInline } from "./raw-html";
@@ -131,7 +134,16 @@ export function createHiermarkEditorExtensions(
     HiermarkHtmlInline,
     HiermarkHtmlBlock,
     HiermarkMarkdown,
-    BlockId.configure(blockIdTypes ? { types: blockIdTypes } : {}),
+    BlockId.configure({
+      ...(blockIdTypes ? { types: blockIdTypes } : {}),
+      // Never create the first node of a shared document as mount mechanics.
+      ...(collab
+        ? {
+            deferInitialStamp: () =>
+              (collab.ydoc as Y.Doc).getXmlFragment(HIERMARK_COLLAB_FIELD).length === 0,
+          }
+        : {}),
+    }),
   ];
 
   if (imageUpload) {
@@ -152,7 +164,9 @@ export function createHiermarkEditorExtensions(
   }
 
   if (collab) {
-    extensions.push(Collaboration.configure({ document: collab.ydoc as any }));
+    extensions.push(
+      Collaboration.configure({ document: collab.ydoc as any, field: HIERMARK_COLLAB_FIELD }),
+    );
     if (collab.provider?.awareness) {
       extensions.push(
         CollaborationCaret.configure({

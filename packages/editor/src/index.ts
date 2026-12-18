@@ -24,9 +24,25 @@ export type {
 
 // Collaboration
 export { createHocuspocusCollab, flushAndDestroy } from "./collab/hocuspocus";
-export { BlockId } from "./extensions/block-id";
+export type { HocuspocusProviderFactory, HocuspocusProviderInit } from "./collab/hocuspocus";
+export {
+  HIERMARK_COLLAB_FIELD,
+  HIERMARK_COLLAB_META,
+  HIERMARK_COLLAB_SEEDED,
+  seedSharedDoc,
+  sharedDocNeedsSeed,
+} from "./collab/seed";
+export { BlockId, ensureBlockIds } from "./extensions/block-id";
 export type { BlockIdOptions } from "./extensions/block-id";
 export { HiermarkCodeBlock, hiermarkLowlight } from "./extensions/code-block";
+export { HiermarkMarkdown } from "./extensions/markdown";
+export {
+  HiermarkHtmlBlock,
+  HiermarkHtmlInline,
+  RAW_HTML_BLOCK,
+  RAW_HTML_INLINE,
+} from "./extensions/raw-html";
+export { fitToSchema } from "./extensions/schema-fit";
 export { HiermarkInlineMath, HiermarkBlockMath } from "./extensions/math";
 export type { HiermarkMathClick, HiermarkMathOptions } from "./extensions/math";
 export { Sanitize, isSafeUri, isSafeImageSrc } from "./extensions/sanitize";

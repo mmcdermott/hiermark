@@ -100,6 +100,16 @@
   border-color: var(--hiermark-accent);
 }
 
+/* Shown above the read-only view of `value` while the first sync is overdue. */
+.hiermark-editor .hiermark-collab-notice {
+  margin: 0 0 0.5em;
+  padding: 0.35em 0.6em;
+  font-size: 0.85em;
+  color: var(--hiermark-text-muted, #6b7280);
+  background: var(--hiermark-code-bg, rgba(127, 127, 127, 0.12));
+  border-radius: 4px;
+}
+
 /* HTML the editor does not model, kept verbatim and shown as its source. */
 .hiermark-editor .hiermark-raw-html,
 .hiermark-editor .hiermark-raw-html-block {

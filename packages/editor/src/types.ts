@@ -143,9 +143,26 @@ export interface HiermarkOpenBranchChildEvent {
   childSurfaceId: HiermarkSurfaceId;
 }
 
+/**
+ * Who changed the document:
+ *
+ * - `"local"` — this editor's user (typing, paste, toolbar, undo / redo, the
+ *   source textarea) or this host (`handle.setContent`, `updateBlock`, a
+ *   `revision` swap, an annotation write-back);
+ * - `"remote"` — a collaborator, or anything else that reached the document
+ *   through the shared Y.Doc (another tab, a server-side edit).
+ */
+export type HiermarkChangeOrigin = "local" | "remote";
+
 export interface HiermarkEditorChangeEvent {
   surfaceId: HiermarkSurfaceId;
   content: HiermarkEditorContent;
+  /**
+   * Where the change came from. An autosave should usually act on `"local"`
+   * only — otherwise every connected client saves on every peer keystroke.
+   * Always `"local"` without collaboration.
+   */
+  origin: HiermarkChangeOrigin;
 }
 
 // ---------------------------------------------------------------------------
@@ -328,10 +345,24 @@ export interface HiermarkCollaborationUser {
   color?: string;
 }
 
-/** A transport provider (e.g. Hocuspocus) — the subset Hiermark relies on. */
+/**
+ * A transport provider (e.g. Hocuspocus) — the subset Hiermark relies on.
+ *
+ * Events the editor listens to for the whole session (all optional — a
+ * provider that never emits one simply never reports that transition):
+ *
+ * | event                  | payload                                                | becomes |
+ * | ---------------------- | ------------------------------------------------------ | ------- |
+ * | `synced`               | `{ state: boolean }` (or nothing = `true`)             | status `"synced"` |
+ * | `status`               | `{ status: "connecting" \| "connected" \| "disconnected" }` | the matching status |
+ * | `authenticationFailed` | `{ reason: string }`                                   | status `"unauthorized"` + `onError` |
+ * | `unsyncedChanges`      | `{ number: number }`                                   | `onUnsyncedChangesChange` |
+ */
 export interface HiermarkCollaborationProvider {
   synced: boolean;
   hasUnsyncedChanges: boolean;
+  /** Count of local changes the server has not acknowledged, when the transport tracks it. */
+  unsyncedChanges?: number;
   awareness?: unknown;
   on(event: string, handler: (...args: any[]) => void): void;
   off(event: string, handler: (...args: any[]) => void): void;
@@ -342,15 +373,40 @@ export interface HiermarkCollaborationProvider {
 export interface HiermarkCollaborationRuntime {
   /** The Yjs document (typed as unknown to avoid leaking the yjs type here). */
   ydoc: unknown;
+  /**
+   * Open the transport. Resolve once it is **connected** (the editor reports
+   * `"connected"` at that point); reject if it cannot connect — the editor
+   * retries (`maxRetries`) and then shows the error state.
+   */
   connect(): Promise<HiermarkCollaborationProvider>;
 }
 
-/** Lifecycle of the collaboration connection (drives host spinners / analytics). */
+/**
+ * The state of the collaboration session, reported through `onStatusChange`
+ * for as long as the editor is mounted — not only while it first connects.
+ *
+ * - `"connecting"` — opening the transport (first connect, a retry, or the
+ *   transport's own reconnect after a drop).
+ * - `"connected"` — the transport is open; the document has not synced yet.
+ * - `"synced"` — the server's state has arrived and edits flow both ways. With
+ *   `onUnsyncedChangesChange` at 0, everything typed is on the server.
+ * - `"disconnected"` — the transport dropped after it was up. The editor stays
+ *   mounted and editable; edits are kept locally and merge on reconnect.
+ * - `"timedout"` — the first sync did not arrive within `initialSyncTimeoutMs`.
+ *   The editor shows `value` read-only until it does; nothing is written to the
+ *   shared document meanwhile.
+ * - `"unauthorized"` — the server rejected the token. Before the first sync the
+ *   error state (with Retry) is shown; after it the editor stays mounted and
+ *   the transport keeps retrying with a freshly resolved token.
+ * - `"error"` — connecting failed after all retries; the error state is shown.
+ */
 export type HiermarkCollaborationStatus =
   | "connecting"
   | "connected"
   | "synced"
+  | "disconnected"
   | "timedout"
+  | "unauthorized"
   | "error";
 
 /** What teardown managed to do with any unsynced changes. */
@@ -366,18 +422,50 @@ export interface HiermarkCollaborationCommonConfig {
   enabled: boolean;
   documentName: string;
   user?: HiermarkCollaborationUser;
+  /**
+   * How long to wait for the first sync (measured from the start of the
+   * connect) before reporting `"timedout"` and showing `value` read-only.
+   * Unset = wait indefinitely on the loading state. The editor never binds to
+   * the shared document, and never writes to it, before the first real sync.
+   */
   initialSyncTimeoutMs?: number;
+  /**
+   * Whether this client may put the first content into a never-opened shared
+   * document, from `value`. Default `true`.
+   *
+   * Set `false` when the **server** seeds the document (e.g. in Hocuspocus
+   * `onLoadDocument`): the client then only ever renders what the server
+   * sends, and an empty document stays empty.
+   *
+   * When `true`, the seed is applied after the first sync, only if the
+   * document is empty and has never been seeded, and idempotently — clients
+   * that open the same new document at the same moment with the same `value`
+   * produce one copy of it, not one each. A markdown `value` only.
+   */
+  seed?: boolean;
   /** Reuse an existing Y.Doc instead of creating one (e.g. for tests). */
   ydoc?: unknown;
   /** Bounded reconnect attempts on a failed `connect()` (default 3, backoff 1/2/4s). */
   maxRetries?: number;
-  /** Observe the connection lifecycle (connecting → connected → synced / error). */
+  /**
+   * Observe the session for its whole life: connecting → connected → synced,
+   * then disconnected / connecting / synced again on every drop, plus
+   * `"timedout"`, `"unauthorized"` and `"error"`. See
+   * {@link HiermarkCollaborationStatus}. Consecutive duplicates are not repeated.
+   */
   onStatusChange?: (status: HiermarkCollaborationStatus) => void;
-  /** A connect failure that has exhausted all retries. */
+  /**
+   * A connect failure that has exhausted all retries, or a rejected token
+   * (the status is then `"unauthorized"`).
+   */
   onError?: (error: Error) => void;
   /** A reconnect attempt is about to run (1-based). */
   onRetry?: (attempt: number) => void;
-  /** The number of locally-pending (not-yet-synced) changes changed. */
+  /**
+   * The number of local changes the server has not acknowledged changed.
+   * "Saved" is honestly `status === "synced"` **and** this count at 0: it
+   * stays above 0 while disconnected or reconnecting.
+   */
   onUnsyncedChangesChange?: (count: number) => void;
   /** Reports the teardown flush outcome (so a host can warn about lost edits). */
   onBeforeUnmount?: (result: HiermarkCollaborationFlushResult) => void;
@@ -387,7 +475,13 @@ export interface HiermarkCollaborationCommonConfig {
 export interface HiermarkCollaborationHocuspocusConfig extends HiermarkCollaborationCommonConfig {
   provider: "hocuspocus";
   url: string;
-  token?: string;
+  /**
+   * Sent to the server for authentication. A string, or a resolver (sync or
+   * async) that is called on **every** connect and reconnect — use a resolver
+   * for short-lived JWTs so a reconnect never presents an expired one. Read
+   * fresh on each render, so a new `token` prop is picked up without remounting.
+   */
+  token?: string | (() => string | Promise<string>);
   runtime?: never;
 }
 
@@ -596,9 +690,13 @@ export interface HiermarkEditorProps<AnnotationData = unknown> {
 
   onReady?: (handle: HiermarkEditorHandle) => void;
   /**
-   * Fires on every edit. The emitted content is `tiptap-json` (cheap); the
-   * markdown serialization is produced only by {@link HiermarkEditorHandle.save} /
-   * the save payload, not on every keystroke.
+   * Fires on every change to the document, with `event.origin` saying whose it
+   * was: `"local"` (this user / this host) or `"remote"` (a collaborator, via
+   * the shared document). Mount mechanics — the initial render of a shared
+   * document, its seed, the block-id stamp — are not changes and do not fire.
+   * The emitted content is `tiptap-json` (cheap); the markdown serialization is
+   * produced only by {@link HiermarkEditorHandle.save} / the save payload, not
+   * on every keystroke.
    */
   onChange?: (event: HiermarkEditorChangeEvent) => void;
   onSnapshotChange?: (snapshot: HiermarkSurfaceSnapshot) => void;

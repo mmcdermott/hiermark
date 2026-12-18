@@ -61,6 +61,89 @@ pnpm add @hiermark/editor react react-dom @tiptap/pm yjs
   bounded reconnect, and lifecycle callbacks.
 - **Theming** — every visual is a CSS variable you can override.
 
+## Collaboration
+
+```tsx
+<HiermarkEditor
+  surfaceId="s1"
+  value={{ kind: "markdown", markdown }}
+  onChange={(e) => {
+    if (e.origin === "local") scheduleSave(); // not on every peer keystroke
+  }}
+  collaboration={{
+    enabled: true,
+    provider: "hocuspocus",
+    url: "wss://collab.example.com",
+    documentName: `doc-${id}`,
+    token: () => fetchCollabToken(id), // string, or a (sync / async) resolver
+    seed: false, // the server seeds the document
+    initialSyncTimeoutMs: 8000,
+    onStatusChange: setStatus,
+    onUnsyncedChangesChange: setPending,
+  }}
+/>
+```
+
+**Status, for the whole session.** `onStatusChange` reports every transition
+while the editor is mounted, not only the first connect:
+
+| status           | meaning                                                                                  |
+| ---------------- | ---------------------------------------------------------------------------------------- |
+| `"connecting"`   | opening the transport (first connect, a retry, or a reconnect after a drop)              |
+| `"connected"`    | the socket is open; the document has not synced yet                                      |
+| `"synced"`       | the server's state has arrived; edits flow both ways                                     |
+| `"disconnected"` | the transport dropped after it was up; the editor stays editable and merges on reconnect |
+| `"timedout"`     | no first sync within `initialSyncTimeoutMs`; `value` is shown read-only until it arrives |
+| `"unauthorized"` | the server rejected the token (`onError` fires too)                                      |
+| `"error"`        | connecting failed after `maxRetries` (default 3); the error state with Retry is shown    |
+
+"Saved" is honestly `status === "synced"` **and** the last `onUnsyncedChangesChange`
+count at `0` — the count stays above zero while disconnected or reconnecting.
+
+**`token`** is a string or a resolver. A resolver runs on every connect and
+reconnect, so a short-lived JWT is never presented stale.
+
+**Nothing is written before the first sync.** The editor binds to the shared
+`Y.Doc` only once the provider has really synced. Until then it shows the
+loading state, or — after `initialSyncTimeoutMs` — `value`, read-only, with no
+handle and no change events.
+
+**Seeding.** A never-opened document needs its first content from somewhere:
+
+- `seed: false` — the server seeds it (e.g. in Hocuspocus `onLoadDocument`,
+  into the `"default"` XML fragment, exported as `HIERMARK_COLLAB_FIELD`). The
+  client only renders what the server sends.
+- `seed: true` (default) — the client seeds from a markdown `value` after the
+  first sync, if the document is empty and was never seeded. The seed is
+  idempotent: clients that open the same new document at the same moment with
+  the same `value` end up with one copy, not one each. It records itself in the
+  document's `hiermark` map (`HIERMARK_COLLAB_META`), so a document its users
+  later emptied is not re-seeded.
+
+**`onChange` carries its origin.** `event.origin` is `"local"` (this user or
+this host) or `"remote"` (a collaborator, through the shared document). The
+initial render of a shared document, its seed and the block-id stamp are mount
+mechanics and do not fire `onChange` at all.
+
+A custom transport plugs in as `collaboration.runtime`; see
+`HiermarkCollaborationProvider` for the events the editor listens to.
+
+## Markdown fidelity
+
+What the editor writes is what it reads back — the test suite re-parses its own
+output. Worth knowing:
+
+- A soft line break (a newline inside a paragraph) is a space; only a hard
+  break (`two spaces + newline`, `\`) breaks the line.
+- HTML the schema has no node for (`<sub>`, `<details>`, comments) is kept
+  verbatim and shown as its source; it is never rendered as HTML. Hiermark's
+  own `<!-- hiermark:… -->` id comments are dropped on load.
+- `$…$` is math by the pandoc rule (no space just inside the delimiters, no
+  digit after the closing `$`), so `$5 and $10` is two prices. A literal `$` is
+  written as `\$` when a block holds more than one.
+- Markdown that does not fit the schema (an image alone on a line, a heading
+  inside a list item) is repaired on load rather than applied as is.
+
 ## Server-side markdown helpers (`@hiermark/editor/markdown`)
 
 The grammar that powers stable ids, containment, checklists, citations, and
