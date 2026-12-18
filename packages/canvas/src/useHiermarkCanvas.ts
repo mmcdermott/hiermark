@@ -21,6 +21,7 @@ import {
 import type {
   HiermarkActivePath,
   HiermarkCanvasColumn,
+  HiermarkCanvasOperationError,
   HiermarkCanvasOperationType,
   HiermarkCanvasProps,
   HiermarkSurfaceId,
@@ -30,23 +31,32 @@ export interface HiermarkCanvasActions {
   activate(surfaceId: HiermarkSurfaceId, blockId?: HiermarkBlockId | null): void;
   updateSnapshot(surfaceId: HiermarkSurfaceId, snapshot: HiermarkSurfaceSnapshot): void;
   toggleCollapsed(surfaceId: HiermarkSurfaceId): void;
-  branchFromBlock(event: HiermarkBranchRequestEvent): Promise<void>;
+  /**
+   * Resolves with the id of the surface the host created **and** the canvas
+   * activated, or `null` when nothing was created/activated (blocked, failed,
+   * or the host returned `activate: false`).
+   */
+  branchFromBlock(event: HiermarkBranchRequestEvent): Promise<HiermarkSurfaceId | null>;
+  /** Same resolution contract as {@link HiermarkCanvasActions.branchFromBlock}. */
   addSibling(
     fromSurfaceId: HiermarkSurfaceId,
     fromBlockId: HiermarkBlockId,
     opts?: { insertOrder?: number; afterEdgeId?: string },
-  ): Promise<void>;
+  ): Promise<HiermarkSurfaceId | null>;
   /**
    * Resolves `true` when the host handler committed the reorder, `false` when
    * it rejected (the error went to `onOperationError`) — so callers (e.g. the
-   * canvas undo stack) can keep their bookkeeping consistent.
+   * canvas undo stack) can keep their bookkeeping consistent. `orderedEdgeIds`
+   * must be an exact permutation of the anchor's whole sibling group; anything
+   * else resolves `false` without calling the host.
    */
   reorderSiblings(
     fromSurfaceId: HiermarkSurfaceId,
     fromBlockId: HiermarkBlockId,
     orderedEdgeIds: string[],
   ): Promise<boolean>;
-  removeSurface(surfaceId: HiermarkSurfaceId): Promise<void>;
+  /** Resolves `true` when the host deleted the surface, `false` when it was blocked or failed. */
+  removeSurface(surfaceId: HiermarkSurfaceId): Promise<boolean>;
 }
 
 export interface UseHiermarkCanvasResult<SurfaceMeta = unknown, EdgeMeta = unknown> {
@@ -92,7 +102,13 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // one surface don't clear its pending state when the first settles.
   const [pendingCounts, setPendingCounts] = useState<Record<HiermarkSurfaceId, number>>({});
   const pendingSurfaceIds = useMemo(() => new Set(Object.keys(pendingCounts)), [pendingCounts]);
-  const onActiveChange = props.onActiveChange;
+  // Every action reads the host's props at CALL time through this ref, so the
+  // action functions keep one identity for the life of the canvas. A host that
+  // passes inline callbacks / a fresh `handlers` object on each render (most
+  // do) therefore does not invalidate the actions — which is what lets the
+  // surface components stay memoized across caret moves.
+  const live = useRef({ props, behavior });
+  live.current = { props, behavior };
   // Keep live refs so async callbacks don't read stale edges / active id.
   const edgesRef = useRef(props.branchEdges);
   edgesRef.current = props.branchEdges;
@@ -101,30 +117,39 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
 
   const activate = useCallback(
     (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null = null) => {
+      // Compare against the live active surface (two activations in one tick
+      // must not both read as a surface change), then advance it; the next
+      // render re-syncs it with a controlled `activeSurfaceId`.
+      const previousSurfaceId = activeRef.current;
+      const reason = previousSurfaceId === surfaceId ? "block" : "surface";
+      activeRef.current = surfaceId;
       setInternalActiveSurface(surfaceId);
       setInternalActiveBlock(blockId);
-      onActiveChange?.({ surfaceId, blockId });
+      const { onActiveChange, onActiveSurfaceChange } = live.current.props;
+      onActiveChange?.({ surfaceId, blockId, reason });
+      if (reason === "surface") onActiveSurfaceChange?.({ surfaceId, previousSurfaceId });
     },
-    [onActiveChange],
+    [],
   );
 
-  const onOperationError = props.onOperationError;
+  const onOperationError = useCallback(
+    (error: HiermarkCanvasOperationError) => live.current.props.onOperationError?.(error),
+    [],
+  );
   const updateSnapshot = useCallback(
     (surfaceId: HiermarkSurfaceId, snapshot: HiermarkSurfaceSnapshot) => {
       setSnapshots((prev) =>
         prev[surfaceId] === snapshot ? prev : { ...prev, [surfaceId]: snapshot },
       );
-      const run = props.handlers.updateSurfaceSnapshot;
+      const run = live.current.props.handlers.updateSurfaceSnapshot;
       if (!run) return;
       // Route sync throws AND async rejections to onOperationError — a host
       // persisting snapshots must never produce an unhandled rejection.
       void Promise.resolve()
         .then(() => run({ surfaceId, snapshot }))
-        .catch((error: unknown) =>
-          onOperationError?.({ type: "update-snapshot", surfaceId, error }),
-        );
+        .catch((error: unknown) => onOperationError({ type: "update-snapshot", surfaceId, error }));
     },
-    [props.handlers, onOperationError],
+    [onOperationError],
   );
 
   const toggleCollapsed = useCallback((surfaceId: HiermarkSurfaceId) => {
@@ -136,22 +161,61 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     });
   }, []);
 
+  // Operations in flight by affordance, so a second click on the same
+  // affordance while the first is pending is ignored instead of duplicated.
+  const inFlightKeys = useRef(new Set<string>());
   const withPending = useCallback(
     async (
       surfaceId: HiermarkSurfaceId,
       type: HiermarkCanvasOperationType,
-      run: () => Promise<void>,
+      /** `op.timedOut` flips once the canvas has given up on this run. */
+      run: (op: { timedOut: boolean }) => Promise<void>,
+      /** Identity of the affordance; a pending run with the same key wins. */
+      key?: string,
     ): Promise<boolean> => {
+      if (key) {
+        if (inFlightKeys.current.has(key)) return false;
+        inFlightKeys.current.add(key);
+      }
       setPendingCounts((prev) => ({ ...prev, [surfaceId]: (prev[surfaceId] ?? 0) + 1 }));
+      const op = { timedOut: false };
+      const timeoutMs = live.current.behavior.operationTimeoutMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await run();
+        const work = run(op);
+        if (timeoutMs > 0) {
+          const outcome = await Promise.race([
+            work.then(() => "done" as const),
+            new Promise<"timeout">((resolve) => {
+              timer = setTimeout(() => resolve("timeout"), timeoutMs);
+            }),
+          ]);
+          if (outcome === "timeout") {
+            // A handler that never settles must not leave the surface pending
+            // forever. Give up: clear pending, tell the host, and ignore
+            // whatever the handler eventually does.
+            op.timedOut = true;
+            work.catch(() => {});
+            onOperationError({
+              type,
+              surfaceId,
+              timedOut: true,
+              error: new Error(`Hiermark canvas: "${type}" timed out after ${timeoutMs} ms`),
+            });
+            return false;
+          }
+        } else {
+          await work;
+        }
         return true;
       } catch (error) {
         // Surface the rejection rather than letting it become an unhandled
         // promise rejection; the host owns recovery.
-        onOperationError?.({ type, surfaceId, error });
+        onOperationError({ type, surfaceId, error });
         return false;
       } finally {
+        if (timer) clearTimeout(timer);
+        if (key) inFlightKeys.current.delete(key);
         setPendingCounts((prev) => {
           const remaining = (prev[surfaceId] ?? 0) - 1;
           const next = { ...prev };
@@ -169,19 +233,20 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       fromSurfaceId: HiermarkSurfaceId,
       fromBlockId: HiermarkBlockId,
       opts?: { insertOrder?: number; afterEdgeId?: string },
-    ) => {
-      if (!props.handlers.createSiblingSurface) return;
+    ): Promise<HiermarkSurfaceId | null> => {
+      const { props, behavior } = live.current;
+      if (!props.handlers.createSiblingSurface) return null;
       // The behavior flag is enforced at the ACTION layer (not only in
       // rendering), so a gutter affordance, custom slot, or imperative call
       // can't bypass a host that disabled sibling creation.
       if (!behavior.enableSiblingBranchCreation) {
-        onOperationError?.({
+        onOperationError({
           type: "create-sibling",
           surfaceId: fromSurfaceId,
           blocked: true,
           reason: "behavior.enableSiblingBranchCreation is false",
         });
-        return;
+        return null;
       }
       // The canvas is the single source of order truth: resolve where the new
       // sibling lands and which existing siblings shift, so every host gets
@@ -197,72 +262,84 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           ? (group.find((e) => e.id === afterEdgeId)?.order ?? appendOrder - 1) + 1
           : appendOrder);
       const { shiftedSiblingOrders } = computeSiblingInsert(group, insertOrder);
-      await withPending(fromSurfaceId, "create-sibling", async () => {
-        const result = await props.handlers.createSiblingSurface!({
-          fromSurfaceId,
-          fromBlockId,
-          ...(afterEdgeId ? { insertAfterEdgeId: afterEdgeId } : {}),
-          order: insertOrder,
-          ...(Object.keys(shiftedSiblingOrders).length ? { shiftedSiblingOrders } : {}),
-        });
-        if (result?.activate !== false && result?.surface) activate(result.surface.id, null);
-      });
+      let created: HiermarkSurfaceId | null = null;
+      await withPending(
+        fromSurfaceId,
+        "create-sibling",
+        async (op) => {
+          const result = await props.handlers.createSiblingSurface!({
+            fromSurfaceId,
+            fromBlockId,
+            ...(afterEdgeId ? { insertAfterEdgeId: afterEdgeId } : {}),
+            order: insertOrder,
+            ...(Object.keys(shiftedSiblingOrders).length ? { shiftedSiblingOrders } : {}),
+          });
+          if (op.timedOut) return;
+          if (result?.activate !== false && result?.surface) {
+            activate(result.surface.id, null);
+            created = result.surface.id;
+          }
+        },
+        `create-sibling:${fromSurfaceId}:${fromBlockId}:${insertOrder}`,
+      );
+      return created;
     },
-    [props.handlers, behavior.enableSiblingBranchCreation, onOperationError, withPending, activate],
+    [onOperationError, withPending, activate],
   );
 
   const branchFromBlock = useCallback(
-    async (event: HiermarkBranchRequestEvent) => {
+    async (event: HiermarkBranchRequestEvent): Promise<HiermarkSurfaceId | null> => {
+      const { props, behavior } = live.current;
       // A block that already has a branch child presents an "add sibling"
       // affordance — route it to the sibling path (append) when the host
       // supports it, so the two affordances hit the handlers the design
       // intends. addSibling itself enforces enableSiblingBranchCreation.
       if (event.mode === "add-sibling" && props.handlers.createSiblingSurface) {
         if (!behavior.enableSiblingBranchCreation) {
-          onOperationError?.({
+          onOperationError({
             type: "create-sibling",
             surfaceId: event.surfaceId,
             blocked: true,
             reason: "behavior.enableSiblingBranchCreation is false",
           });
-          return;
+          return null;
         }
-        await addSibling(event.surfaceId, event.blockId);
-        return;
+        return addSibling(event.surfaceId, event.blockId);
       }
       // Respect the behavior flag even if a stray affordance fired.
-      if (!behavior.enableBranchCreation) return;
+      if (!behavior.enableBranchCreation) return null;
       const createSurfaceFromBlock = props.handlers.createSurfaceFromBlock;
       if (!createSurfaceFromBlock) {
         devWarn(
           "no-create-handler",
           "a branch was requested but handlers.createSurfaceFromBlock is not set — provide it or set behavior.enableBranchCreation to false.",
         );
-        return;
+        return null;
       }
-      await withPending(event.surfaceId, "create-branch", async () => {
-        const result = await createSurfaceFromBlock({
-          sourceSurfaceId: event.surfaceId,
-          sourceBlockId: event.blockId,
-          sourceBlockSnapshot: event.blockSnapshot,
-          sourceSurfaceSnapshot: event.surfaceSnapshot,
-          suggestedTitle: event.textPreview,
-          saveSourceSurface: event.save,
-        });
-        if (result?.activate !== false && result?.surface) {
-          activate(result.surface.id, null);
-        }
-      });
+      let created: HiermarkSurfaceId | null = null;
+      await withPending(
+        event.surfaceId,
+        "create-branch",
+        async (op) => {
+          const result = await createSurfaceFromBlock({
+            sourceSurfaceId: event.surfaceId,
+            sourceBlockId: event.blockId,
+            sourceBlockSnapshot: event.blockSnapshot,
+            sourceSurfaceSnapshot: event.surfaceSnapshot,
+            suggestedTitle: event.textPreview,
+            saveSourceSurface: event.save,
+          });
+          if (op.timedOut) return;
+          if (result?.activate !== false && result?.surface) {
+            activate(result.surface.id, null);
+            created = result.surface.id;
+          }
+        },
+        `create-branch:${event.surfaceId}:${event.blockId}`,
+      );
+      return created;
     },
-    [
-      props.handlers,
-      behavior.enableBranchCreation,
-      behavior.enableSiblingBranchCreation,
-      onOperationError,
-      withPending,
-      activate,
-      addSibling,
-    ],
+    [onOperationError, withPending, activate, addSibling],
   );
 
   const reorderSiblings = useCallback(
@@ -271,9 +348,21 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       fromBlockId: HiermarkBlockId,
       orderedEdgeIds: string[],
     ): Promise<boolean> => {
+      const { props } = live.current;
       if (!props.handlers.reorderBranchSiblings) return false;
-      // Strict guard (spec §8.3): only same-anchor siblings may be reordered.
+      // Strict guard (spec §8.3): only same-anchor siblings may be reordered…
       if (!areSameAnchorSiblings(edgesRef.current, orderedEdgeIds)) return false;
+      // …and only as an exact permutation of the anchor's WHOLE sibling group.
+      // A partial or duplicated list (a stale order captured before a sibling
+      // was added) would leave the host with an inconsistent order.
+      const group = siblingEdges(edgesRef.current, fromSurfaceId, fromBlockId);
+      if (
+        group.length !== orderedEdgeIds.length ||
+        new Set(orderedEdgeIds).size !== orderedEdgeIds.length ||
+        !group.every((e) => orderedEdgeIds.includes(e.id))
+      ) {
+        return false;
+      }
       const orderedSurfaceIds = orderedEdgeIds.map(
         (id) => edgesRef.current.find((e) => e.id === id)!.toSurfaceId,
       );
@@ -286,12 +375,13 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         });
       });
     },
-    [props.handlers, withPending],
+    [withPending],
   );
 
   const removeSurface = useCallback(
-    async (surfaceId: HiermarkSurfaceId) => {
-      if (!props.handlers.deleteSurface) return;
+    async (surfaceId: HiermarkSurfaceId): Promise<boolean> => {
+      const { props, behavior } = live.current;
+      if (!props.handlers.deleteSurface) return false;
       const edgesBefore = edgesRef.current;
       const parentSurfaceId = edgesBefore.find((e) => e.toSurfaceId === surfaceId)?.fromSurfaceId;
       const incomingEdgeId = edgesBefore.find((e) => e.toSurfaceId === surfaceId)?.id;
@@ -316,44 +406,43 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         behavior.deleteSurfacePolicy === "prevent-if-has-children" &&
         descendantSurfaceIds.length
       ) {
-        onOperationError?.({
+        onOperationError({
           type: "delete-surface",
           surfaceId,
           blocked: true,
           reason: 'deleteSurfacePolicy is "prevent-if-has-children" and this surface has children',
         });
-        return;
+        return false;
       }
-      await withPending(surfaceId, "delete-surface", async () => {
-        await props.handlers.deleteSurface!({
-          surfaceId,
-          ...(incomingEdgeId ? { incomingEdgeId } : {}),
-          descendantSurfaceIds,
-          policy: behavior.deleteSurfacePolicy,
-        });
-        // If the (live) active surface was deleted or orphaned by this delete,
-        // re-activate the deleted surface's parent so it doesn't vanish.
-        if (removedSet.has(activeRef.current)) {
-          activate(parentSurfaceId ?? props.rootSurfaceId, null);
-        }
-        // Evict the snapshot cache for everything the host removed (prevents a
-        // stale snapshot corrupting ordering if a surface id is later reused).
-        setSnapshots((prev) => {
-          const next = { ...prev };
-          delete next[surfaceId];
-          for (const d of descendantSurfaceIds) delete next[d];
-          return next;
-        });
-      });
+      return withPending(
+        surfaceId,
+        "delete-surface",
+        async (op) => {
+          await props.handlers.deleteSurface!({
+            surfaceId,
+            ...(incomingEdgeId ? { incomingEdgeId } : {}),
+            descendantSurfaceIds,
+            policy: behavior.deleteSurfacePolicy,
+          });
+          if (op.timedOut) return;
+          // If the (live) active surface was deleted or orphaned by this delete,
+          // re-activate the deleted surface's parent so it doesn't vanish.
+          if (removedSet.has(activeRef.current)) {
+            activate(parentSurfaceId ?? props.rootSurfaceId, null);
+          }
+          // Evict the snapshot cache for everything the host removed (prevents a
+          // stale snapshot corrupting ordering if a surface id is later reused).
+          setSnapshots((prev) => {
+            const next = { ...prev };
+            delete next[surfaceId];
+            for (const d of descendantSurfaceIds) delete next[d];
+            return next;
+          });
+        },
+        `delete-surface:${surfaceId}`,
+      );
     },
-    [
-      props.handlers,
-      behavior.deleteSurfacePolicy,
-      withPending,
-      activate,
-      props.rootSurfaceId,
-      onOperationError,
-    ],
+    [withPending, activate, onOperationError],
   );
 
   const activePath = useMemo(
@@ -372,13 +461,17 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // and the context memo are snapshot-free — stable across snapshot-only
   // updates — and the columns memo re-runs only the BFS + sibling-ordering pass
   // (which is all the snapshot actually drives) when a snapshot changes.
+  //
+  // The active BLOCK is deliberately not an input: no part of the projection
+  // (columns, path states, display modes) depends on it, and including it
+  // rebuilt every surface's item — and so re-rendered the whole canvas — on
+  // each caret move between blocks. It lives on `activePath` only.
   const topologyInput = useMemo(
     () => ({
       rootSurfaceId: props.rootSurfaceId,
       surfaces: props.surfaces,
       branchEdges: props.branchEdges,
       activeSurfaceId,
-      activeBlockId,
       collapsedSurfaceIds,
       layout,
     }),
@@ -387,7 +480,6 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       props.surfaces,
       props.branchEdges,
       activeSurfaceId,
-      activeBlockId,
       collapsedSurfaceIds,
       layout,
     ],
@@ -403,8 +495,9 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       projectColumnsFromContext<SurfaceMeta, EdgeMeta>(projectionContext, {
         ...topologyInput,
         snapshotsBySurfaceId: snapshots,
+        blockOrderBySurfaceId: props.blockOrderBySurfaceId,
       }),
-    [projectionContext, topologyInput, snapshots],
+    [projectionContext, topologyInput, snapshots, props.blockOrderBySurfaceId],
   );
 
   const actions = useMemo<HiermarkCanvasActions>(

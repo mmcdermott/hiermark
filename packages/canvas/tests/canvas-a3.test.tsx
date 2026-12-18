@@ -156,7 +156,11 @@ describe("canvas A3 — keyboard navigation", () => {
     );
     await waitFor(() => expect(container.querySelector('[data-surface-id="s_a"]')).not.toBeNull());
     fireEvent.keyDown(canvasEl(container), { key: "ArrowRight", altKey: true });
-    expect(onActiveChange).toHaveBeenCalledWith({ surfaceId: "s_a", blockId: null });
+    expect(onActiveChange).toHaveBeenCalledWith({
+      surfaceId: "s_a",
+      blockId: null,
+      reason: "surface",
+    });
   });
 
   it("Alt+Right follows the active block's edge, not the first sibling group", async () => {
@@ -173,7 +177,11 @@ describe("canvas A3 — keyboard navigation", () => {
     );
     await waitFor(() => expect(container.querySelector('[data-surface-id="s_b"]')).not.toBeNull());
     fireEvent.keyDown(canvasEl(container), { key: "ArrowRight", altKey: true });
-    expect(onActiveChange).toHaveBeenCalledWith({ surfaceId: "s_b", blockId: null });
+    expect(onActiveChange).toHaveBeenCalledWith({
+      surfaceId: "s_b",
+      blockId: null,
+      reason: "surface",
+    });
   });
 
   it("marks a surface aria-busy + shows a spinner while an op is pending", async () => {

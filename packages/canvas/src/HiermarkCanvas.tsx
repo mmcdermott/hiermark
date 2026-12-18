@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -36,16 +37,21 @@ import {
 
 import { resolveBehavior, resolveLayout } from "./defaults";
 import { devWarn } from "./devWarn";
-import { useHiermarkCanvas } from "./useHiermarkCanvas";
+import { previewText } from "./previewText";
+import { SaveController } from "./saveController";
+import { buildIndices, collectDescendants } from "./topology/buildIndices";
+import { useHiermarkCanvas, type HiermarkCanvasActions } from "./useHiermarkCanvas";
 import { HiermarkConnectorsOverlay } from "./connectors/HiermarkConnectorsOverlay";
 import type { HiermarkHoverTarget } from "./connectors/connectors";
 import { siblingEdgeOrder } from "./topology/siblingOrder";
 import type {
   HiermarkAddSiblingButtonProps,
   HiermarkBlockId,
+  HiermarkBranchPolicy,
   HiermarkCanvasColumn,
   HiermarkCanvasItem,
   HiermarkCanvasProps,
+  HiermarkCanvasSlots,
   HiermarkGroupHeaderProps,
   HiermarkSurfaceId,
 } from "./types";
@@ -158,16 +164,59 @@ function buildChildrenBySurface(
 
 const NO_CHILDREN: Record<string, HiermarkBranchChildSummary[]> = {};
 
+/** Whether `a` holds exactly the members of `b` (any order, no duplicates). */
+function isPermutation(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && new Set(a).size === a.length && a.every((id) => b.includes(id));
+}
+
+// Module-level so the dnd-kit sensors (memoized on their options object) keep
+// one identity: inline options rebuilt the sensors on every canvas render,
+// which re-rendered every sortable surface through dnd-kit's context.
+const POINTER_SENSOR_OPTIONS = { activationConstraint: { distance: 4 } };
+const KEYBOARD_SENSOR_OPTIONS = { coordinateGetter: sortableKeyboardCoordinates };
+
 interface ItemProps {
   item: HiermarkCanvasItem;
-  canvas: ReturnType<typeof useHiermarkCanvas>;
-  props: HiermarkCanvasProps;
+  /** Stable canvas actions (see useHiermarkCanvas). */
+  actions: HiermarkCanvasActions;
+  collapsed: boolean;
+  /** A topology operation on this surface is in flight. */
+  pending: boolean;
+  /** The active block — passed to the ACTIVE surface only (null elsewhere). */
+  activeBlockId: HiermarkBlockId | null;
+  /** This surface's editor snapshot — passed to non-editor display modes only. */
+  snapshot: HiermarkSurfaceSnapshot | undefined;
+  // Render-affecting pieces of the host's props, passed individually so an
+  // unrelated prop change (or a re-created `slots`/`handlers` object holding
+  // the same members) does not re-render every surface.
+  Frame: HiermarkCanvasSlots["SurfaceFrame"];
+  HeaderSlot: HiermarkCanvasSlots["SurfaceHeader"];
+  PreviewSlot: HiermarkCanvasSlots["SurfacePreview"];
+  BodySlot: HiermarkCanvasSlots["SurfaceBody"];
+  /** Deletion is enabled and handled (the surface must also have a parent edge). */
+  canDelete: boolean;
+  /** Sibling creation is enabled and handled. */
+  canAddSibling: boolean;
+  branchPolicy: HiermarkBranchPolicy;
+  editorDefaults: HiermarkCanvasProps["editorDefaults"];
+  editorProps: HiermarkCanvasProps["editorProps"];
+  annotationRegistry: HiermarkCanvasProps["annotationRegistry"];
+  annotationContext: unknown;
   /** Report this surface's live editor handle to the canvas (null on teardown). */
   registerHandle: (surfaceId: HiermarkSurfaceId, handle: HiermarkEditorHandle | null) => void;
+  /** The canvas's save controller (stable identity). */
+  saves: SaveController;
+  /** Delete a surface through the host (holds its saves while pending). */
+  removeSurface: (surfaceId: HiermarkSurfaceId) => void;
   /** Precomputed branch-child summaries for THIS surface (stable identity). */
   branchChildren: Record<string, HiermarkBranchChildSummary[]>;
   /** Hand keyboard focus into a surface's editor (parks until it mounts). */
   focusEditor: (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null) => void;
+  /** Await a create action, then focus the surface it created (see `behavior.focusCreatedSurface`). */
+  createAndFocus: (
+    sourceSurfaceId: HiermarkSurfaceId,
+    created: Promise<HiermarkSurfaceId | null>,
+  ) => void;
   sortable: boolean;
   depth: number;
   /** 1-based position among this column's surfaces (ARIA tree). */
@@ -176,13 +225,35 @@ interface ItemProps {
   setsize: number;
 }
 
-function SurfaceItem({
+/**
+ * One surface card. Memoized: every prop is either stable or specific to this
+ * surface, so moving the caret between blocks (which changes only the active
+ * surface's `activeBlockId`) re-renders one surface, not the whole canvas.
+ */
+const SurfaceItem = memo(function SurfaceItem({
   item,
-  canvas,
-  props,
+  actions,
+  collapsed,
+  pending,
+  activeBlockId,
+  snapshot,
+  Frame,
+  HeaderSlot,
+  PreviewSlot,
+  BodySlot,
+  canDelete: deletionEnabled,
+  canAddSibling,
+  branchPolicy,
+  editorDefaults,
+  editorProps,
+  annotationRegistry,
+  annotationContext,
   registerHandle,
+  saves,
+  removeSurface,
   branchChildren,
   focusEditor,
+  createAndFocus,
   sortable,
   depth,
   posinset,
@@ -190,7 +261,6 @@ function SurfaceItem({
 }: ItemProps) {
   const surface = item.surface;
   const hasChildren = Object.keys(branchChildren).length > 0;
-  const collapsed = canvas.collapsedSurfaceIds.has(surface.id);
   const edgeId = item.incomingEdge?.id ?? surface.id;
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: edgeId,
@@ -201,113 +271,24 @@ function SurfaceItem({
     transition,
     opacity: isDragging ? 0.6 : 1,
   };
-  const pending = canvas.pendingSurfaceIds.has(surface.id);
+  // Per-surface editor props (collaboration room, placeholder…), resolved once
+  // per surface object / resolver identity and layered over `editorDefaults`.
+  const surfaceEditorProps = useMemo(() => editorProps?.(surface), [editorProps, surface]);
 
-  // Debounced persistence through the host's saveSurface handler.
-  const handleRef = useRef<HiermarkEditorHandle | null>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveSurfaceRef = useRef(props.handlers.saveSurface);
-  saveSurfaceRef.current = props.handlers.saveSurface;
-  const onOperationErrorRef = useRef(props.onOperationError);
-  onOperationErrorRef.current = props.onOperationError;
-  // Serialize saves so the host never receives overlapping/out-of-order writes:
-  // only one save is in flight at a time, and any save requested while one is
-  // running coalesces into exactly one follow-up with the latest content (so the
-  // newest snapshot always wins, fixing the unmount/remount + double-timer race).
-  const savingRef = useRef(false);
-  const pendingRef = useRef(false);
-  // A payload captured at editor teardown while a save was in flight — sent as
-  // exactly one final write after the in-flight save settles (even though the
-  // component may be gone by then), so the user's last edits are never dropped.
-  const trailingPayloadRef = useRef<Awaited<ReturnType<HiermarkEditorHandle["save"]>> | null>(null);
-  const runSave = () => {
-    const handle = handleRef.current;
-    const save = saveSurfaceRef.current;
-    if (!handle || !save) return;
-    if (savingRef.current) {
-      pendingRef.current = true; // coalesce: re-save once the in-flight one settles
-      return;
-    }
-    savingRef.current = true;
-    pendingRef.current = false;
-    void handle
-      .save()
-      .then((payload) => save(payload))
-      .catch((error: unknown) =>
-        onOperationErrorRef.current?.({ type: "save-surface", surfaceId: surface.id, error }),
-      )
-      .finally(() => {
-        savingRef.current = false;
-        // A teardown-captured payload is the authoritative final content.
-        const trailing = trailingPayloadRef.current;
-        if (trailing) {
-          trailingPayloadRef.current = null;
-          void Promise.resolve()
-            .then(() => saveSurfaceRef.current?.(trailing))
-            .catch((error: unknown) =>
-              onOperationErrorRef.current?.({ type: "save-surface", surfaceId: surface.id, error }),
-            );
-          return;
-        }
-        // Re-save the latest content if more edits arrived mid-save — the
-        // editor may already be unmounting, but Tiptap serves save() from the
-        // cached state, and skipping here is what used to drop final edits.
-        if (pendingRef.current && handleRef.current) runSave();
-      });
-  };
-  const scheduleSave = () => {
-    if (!saveSurfaceRef.current) return;
-    // Changes before onReady (the editor's initial block-id stamping) are
-    // mount mechanics, not user edits — arming the timer for them made every
-    // freshly-mounted surface "dirty" and fired spurious unmount saves.
-    if (!handleRef.current) return;
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(runSave, 800);
-  };
-  // Flush UNSAVED edits when the editor goes away — both when the surface item
-  // unmounts entirely (navigation/reshape) and when it merely de-expands
-  // (displayMode flips, unmounting only the inner editor while this component
-  // stays). With no unsaved edits this is a no-op, so deactivating an
-  // untouched surface no longer fires a spurious save (e.g. right after the
-  // host deleted it).
-  const flushOnTeardown = () => {
-    const hadTimer = saveTimer.current != null;
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-    if (!hadTimer && !pendingRef.current) return;
-    if (!savingRef.current) {
-      runSave();
-      return;
-    }
-    // A save is in flight and newer edits exist: capture the latest payload
-    // NOW, while the editor still serves content, and queue it as the single
-    // trailing write. (handle.save() builds its payload synchronously.)
-    pendingRef.current = false;
-    void handleRef.current
-      ?.save()
-      .then((payload) => {
-        trailingPayloadRef.current = payload;
-      })
-      .catch(() => {
-        // The editor was torn down too far to capture — nothing to flush.
-      });
-  };
+  // Persistence is owned by the canvas-level SaveController (dirty flag,
+  // debounce, retry, flush). This component only reports the editor's
+  // lifecycle to it: mounted (attach), edited (markEdited), going away (detach).
   const isExpanded = item.displayMode === "expanded";
   useEffect(() => {
     if (!isExpanded) return;
     return () => {
       // The inner editor is about to unmount (de-expand or full unmount):
-      // flush while the handle is live, then drop it so a stale timer can
-      // never save a freshly-remounted editor's seed content over real edits.
-      flushOnTeardown();
-      handleRef.current = null;
+      // hand unsaved edits to the controller while the handle can still serve
+      // them, then drop the handle so nothing reads a destroyed editor.
+      saves.detach(surface.id);
       registerHandle(surface.id, null);
     };
-    // flushOnTeardown reads everything via refs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isExpanded]);
+  }, [isExpanded, saves, registerHandle, surface.id]);
 
   const frameClass = [
     "hiermark-surface",
@@ -320,24 +301,16 @@ function SurfaceItem({
 
   // Slots (spec §6.11): the canvas keeps the outer treeitem <div> (ref/role/aria/dnd)
   // and lets a slot own the chrome inside. Omitted slots fall back to defaults.
-  const Frame = props.slots?.SurfaceFrame;
-  const HeaderSlot = props.slots?.SurfaceHeader;
-  const PreviewSlot = props.slots?.SurfacePreview;
-  const behavior = resolveBehavior(props.behavior);
   // Explicit activation affordances (Open, preview, outline) unmount on
   // success — without a focus hand-off a keyboard user lands on <body> and
   // re-tabs from the top of the page. The editor receives focus once mounted.
   const onActivate = () => {
-    canvas.actions.activate(surface.id, null);
+    actions.activate(surface.id, null);
     focusEditor(surface.id, null);
   };
   // Affordances honor the behavior flags, not just handler presence.
-  const canDelete =
-    !!item.incomingEdge && !!props.handlers.deleteSurface && behavior.enableSurfaceDeletion;
-  const canAddSiblingFromHeader =
-    !!item.incomingEdge &&
-    !!props.handlers.createSiblingSurface &&
-    behavior.enableSiblingBranchCreation;
+  const canDelete = !!item.incomingEdge && deletionEnabled;
+  const canAddSiblingFromHeader = !!item.incomingEdge && canAddSibling;
 
   const previewNode = PreviewSlot ? (
     <PreviewSlot item={item} onActivate={onActivate} />
@@ -355,7 +328,7 @@ function SurfaceItem({
         className="hiermark-surface-collapse"
         aria-label={collapsed ? "Expand surface" : "Collapse surface"}
         aria-expanded={collapsed ? "false" : "true"}
-        onClick={() => canvas.actions.toggleCollapsed(surface.id)}
+        onClick={() => actions.toggleCollapsed(surface.id)}
       >
         {collapsed ? "▸" : "▾"}
       </button>
@@ -376,8 +349,8 @@ function SurfaceItem({
         <span
           className="hiermark-surface-spinner"
           role="status"
-          aria-label="Saving…"
-          title="Saving…"
+          aria-label="Working…"
+          title="Working…"
         />
       )}
       {item.pathState !== "active" && (
@@ -390,7 +363,7 @@ function SurfaceItem({
           type="button"
           className="hiermark-surface-delete"
           aria-label="Delete surface"
-          onClick={() => void canvas.actions.removeSurface(surface.id)}
+          onClick={() => removeSurface(surface.id)}
         >
           ×
         </button>
@@ -403,16 +376,19 @@ function SurfaceItem({
       item={item}
       onActivate={onActivate}
       collapsed={collapsed}
-      onToggleCollapsed={() => canvas.actions.toggleCollapsed(surface.id)}
+      onToggleCollapsed={() => actions.toggleCollapsed(surface.id)}
       pending={pending}
       {...(sortable ? { dragHandleProps: { ...attributes, ...listeners } } : {})}
-      {...(canDelete ? { onDelete: () => void canvas.actions.removeSurface(surface.id) } : {})}
+      {...(canDelete ? { onDelete: () => removeSurface(surface.id) } : {})}
       {...(canAddSiblingFromHeader
         ? {
             onAddSibling: () =>
-              void canvas.actions.addSibling(
+              createAndFocus(
                 item.incomingEdge!.fromSurfaceId,
-                item.incomingEdge!.fromBlockId,
+                actions.addSibling(
+                  item.incomingEdge!.fromSurfaceId,
+                  item.incomingEdge!.fromBlockId,
+                ),
               ),
           }
         : {})}
@@ -424,42 +400,39 @@ function SurfaceItem({
   const bodyContent: ReactNode =
     item.displayMode === "expanded" ? (
       <HiermarkEditor
-        // Host-provided editor defaults flow through first; the canvas-owned
-        // wiring below (content, branch handlers, snapshot) always wins.
-        {...props.editorDefaults}
+        // Host-provided editor props flow through first (canvas-wide defaults,
+        // then the per-surface resolver); the canvas-owned wiring below
+        // (content, branch handlers, snapshot) always wins.
+        {...editorDefaults}
+        {...surfaceEditorProps}
         surfaceId={surface.id}
         rootBlockId={surface.rootBlockId}
         value={surface.content}
         {...(surface.title !== undefined ? { title: surface.title } : {})}
         editable={!surface.readonly}
         // Block ids are surface-scoped: the active block id belongs to the
-        // active surface only. Broadcasting it to every mounted editor let a
-        // colliding id in another surface light up as active.
-        activeBlockId={surface.id === canvas.activeSurfaceId ? canvas.activeBlockId : null}
+        // active surface only (the canvas passes null to every other one).
+        // Broadcasting it to every mounted editor let a colliding id in
+        // another surface light up as active.
+        activeBlockId={activeBlockId}
         branchChildren={branchChildren}
         // No create handler or disabled branch creation hides every gutter
         // affordance (the action is guarded too); otherwise use the policy.
-        branchPolicy={
-          behavior.enableBranchCreation && props.handlers.createSurfaceFromBlock
-            ? behavior.branchPolicy
-            : NO_BRANCH
-        }
-        {...(props.annotationRegistry ? { annotations: props.annotationRegistry } : {})}
-        {...(props.annotationContext !== undefined
-          ? { annotationContext: props.annotationContext }
-          : {})}
+        branchPolicy={branchPolicy}
+        {...(annotationRegistry ? { annotations: annotationRegistry } : {})}
+        {...(annotationContext !== undefined ? { annotationContext } : {})}
         onReady={(handle) => {
-          handleRef.current = handle;
+          saves.attach(surface.id, handle);
           registerHandle(surface.id, handle);
           // Seed the snapshot cache immediately so this surface's child
           // column orders by document preorder before any edit.
-          canvas.actions.updateSnapshot(surface.id, handle.getSnapshot());
+          actions.updateSnapshot(surface.id, handle.getSnapshot());
         }}
-        onChange={scheduleSave}
-        onBranchRequest={(event) => void canvas.actions.branchFromBlock(event)}
-        onSnapshotChange={(snapshot) => canvas.actions.updateSnapshot(surface.id, snapshot)}
-        onActiveBlockChange={(blockId) => canvas.actions.activate(surface.id, blockId)}
-        onOpenBranchChild={(e) => canvas.actions.activate(e.childSurfaceId, null)}
+        onChange={(event) => saves.markEdited(surface.id, event)}
+        onBranchRequest={(event) => createAndFocus(event.surfaceId, actions.branchFromBlock(event))}
+        onSnapshotChange={(next) => actions.updateSnapshot(surface.id, next)}
+        onActiveBlockChange={(blockId) => actions.activate(surface.id, blockId)}
+        onOpenBranchChild={(e) => actions.activate(e.childSurfaceId, null)}
       />
     ) : (
       // Inactive cards (outline / card / rail). A SurfaceBody slot can replace
@@ -469,21 +442,18 @@ function SurfaceItem({
           item.displayMode === "outline" ? (
             <OutlineBody
               surfaceId={surface.id}
-              snapshot={canvas.snapshotsBySurfaceId[surface.id]}
+              snapshot={snapshot}
               fallbackPreview={previewNode}
               onActivate={onActivate}
             />
           ) : item.displayMode === "rail" ? null : (
             previewNode
           );
-        const BodySlot = props.slots?.SurfaceBody;
         return BodySlot ? (
           <BodySlot
             item={item}
             mode={item.displayMode}
-            {...(canvas.snapshotsBySurfaceId[surface.id]
-              ? { snapshot: canvas.snapshotsBySurfaceId[surface.id] }
-              : {})}
+            {...(snapshot ? { snapshot } : {})}
             onActivate={onActivate}
             defaultBody={defaultBody}
           />
@@ -505,10 +475,10 @@ function SurfaceItem({
         // block id is unchanged), so focus-based activation is what keeps the
         // active surface correct. No-op when this surface is already active.
         onMouseDownCapture={() => {
-          if (item.pathState !== "active") canvas.actions.activate(surface.id, null);
+          if (item.pathState !== "active") actions.activate(surface.id, null);
         }}
         onFocusCapture={() => {
-          if (item.pathState !== "active") canvas.actions.activate(surface.id, null);
+          if (item.pathState !== "active") actions.activate(surface.id, null);
         }}
       >
         {bodyContent}
@@ -550,7 +520,7 @@ function SurfaceItem({
       )}
     </div>
   );
-}
+});
 
 /** Compact outline of a surface's top-level blocks (or a preview fallback). */
 function OutlineBody({
@@ -584,31 +554,15 @@ function OutlineBody({
   );
 }
 
-/** Recursively collect text from a Tiptap/ProseMirror JSON document so a card
- * preview isn't blank when a surface was persisted as `tiptap-json`. */
-function tiptapText(node: unknown): string {
-  if (!node || typeof node !== "object") return "";
-  const n = node as { text?: unknown; content?: unknown };
-  if (typeof n.text === "string") return n.text;
-  if (Array.isArray(n.content)) return n.content.map(tiptapText).join(" ");
-  return "";
-}
-
-function previewText(content: { kind: string; markdown?: string; json?: unknown }): string {
-  const clean = (s: string) =>
-    s
-      .replace(/[#>*_`-]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 240);
-  if (content.kind === "markdown" && content.markdown) return clean(content.markdown);
-  if (content.kind === "tiptap-json" && content.json !== undefined)
-    return clean(tiptapText(content.json));
-  return "";
+interface ColumnGroup {
+  key: string;
+  items: HiermarkCanvasItem[];
+  /** The dnd-kit ids of `items`, in order (stable identity per projection). */
+  sortableIds: string[];
 }
 
 /** Group a column's items by their (parentSurface, anchorBlock) so each sibling set is a sortable context. */
-function groupColumn(column: HiermarkCanvasColumn): { key: string; items: HiermarkCanvasItem[] }[] {
+function groupColumn(column: HiermarkCanvasColumn): ColumnGroup[] {
   const groups = new Map<string, HiermarkCanvasItem[]>();
   for (const item of column.items) {
     const key = item.incomingEdge
@@ -616,7 +570,52 @@ function groupColumn(column: HiermarkCanvasColumn): { key: string; items: Hierma
       : `__root__::${item.surface.id}`;
     (groups.get(key) ?? groups.set(key, []).get(key)!).push(item);
   }
-  return [...groups.entries()].map(([key, items]) => ({ key, items }));
+  return [...groups.entries()].map(([key, items]) => ({
+    key,
+    items,
+    sortableIds: items.map((i) => i.incomingEdge?.id ?? i.surface.id),
+  }));
+}
+
+/** A sibling order shown ahead of the host's props (see `optimistic` below). */
+interface OptimisticOrder {
+  seq: number;
+  fromSurfaceId: HiermarkSurfaceId;
+  fromBlockId: string;
+  /** Edge ids of the whole sibling group, in the order to display. */
+  order: string[];
+  /** The `branchEdges` array current when the host handler resolved. */
+  settledEdges?: readonly unknown[];
+}
+
+/** Re-sequence one sibling group's items inside its column, in place of the
+ * slots the group already occupies. Returns the input when nothing applies. */
+function applyOptimisticOrder(
+  columns: HiermarkCanvasColumn[],
+  optimistic: OptimisticOrder | null,
+): HiermarkCanvasColumn[] {
+  if (!optimistic) return columns;
+  const rank = new Map(optimistic.order.map((id, i) => [id, i]));
+  const inGroup = (item: HiermarkCanvasItem) =>
+    item.incomingEdge?.fromSurfaceId === optimistic.fromSurfaceId &&
+    item.incomingEdge.fromBlockId === optimistic.fromBlockId &&
+    rank.has(item.incomingEdge.id);
+  return columns.map((column) => {
+    const slots: number[] = [];
+    column.items.forEach((item, i) => {
+      if (inGroup(item)) slots.push(i);
+    });
+    if (slots.length < 2) return column;
+    const sorted = slots
+      .map((i) => column.items[i]!)
+      .sort((a, b) => rank.get(a.incomingEdge!.id)! - rank.get(b.incomingEdge!.id)!);
+    if (sorted.every((item, n) => item === column.items[slots[n]!])) return column;
+    const items = [...column.items];
+    slots.forEach((slot, n) => {
+      items[slot] = sorted[n]!;
+    });
+    return { ...column, items };
+  });
 }
 
 /**
@@ -630,10 +629,11 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
 ) {
   const canvas = useHiermarkCanvas(props);
   const rootRef = useRef<HTMLDivElement>(null);
-  const activeSurfaceSet = useMemo(
-    () => new Set(canvas.activePath.surfaceIds),
-    [canvas.activePath.surfaceIds],
-  );
+  // Keyed on the path's CONTENT: the active path object is rebuilt on every
+  // block change, and a new Set here would hand every surface with children a
+  // new `branchChildren` object (re-rendering it and rebuilding its gutter).
+  const activeSurfaceKey = canvas.activePath.surfaceIds.join("\0");
+  const activeSurfaceSet = useMemo(() => new Set(activeSurfaceKey.split("\0")), [activeSurfaceKey]);
   const childrenBySurface = useMemo(
     () => buildChildrenBySurface(props as HiermarkCanvasProps, activeSurfaceSet),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the inputs the builder reads
@@ -641,6 +641,84 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   );
   const layout = useMemo(() => resolveLayout(props.layout), [props.layout]);
   const behavior = useMemo(() => resolveBehavior(props.behavior), [props.behavior]);
+
+  // Latest props/behavior for callbacks that must not change identity.
+  const liveProps = useRef({ props, behavior });
+  liveProps.current = { props, behavior };
+
+  // One save controller per canvas (see saveController.ts). Everything it
+  // needs from the host is read at call time through `liveProps`.
+  const savesRef = useRef<SaveController | null>(null);
+  if (!savesRef.current) {
+    savesRef.current = new SaveController({
+      getSave: () => liveProps.current.props.handlers.saveSurface,
+      getConfig: () => ({
+        debounceMs: liveProps.current.behavior.saveDebounceMs,
+        retryDelayMs: liveProps.current.behavior.saveRetryDelayMs,
+        retryMaxDelayMs: liveProps.current.behavior.saveRetryMaxDelayMs,
+        saveRemoteChanges: liveProps.current.behavior.saveRemoteChanges,
+      }),
+      surfaceExists: (id) => !!liveProps.current.props.surfaces[id],
+      onStateChange: (event) => liveProps.current.props.onSaveStateChange?.(event),
+      onError: (surfaceId, error) =>
+        liveProps.current.props.onOperationError?.({ type: "save-surface", surfaceId, error }),
+    });
+  }
+  const saves = savesRef.current;
+  useEffect(() => {
+    saves.resume();
+    return () => saves.dispose();
+  }, [saves]);
+
+  // Deleting a surface holds its (and its subtree's) saves while the host
+  // works: a write racing the delete is wasted at best. They are dropped when
+  // the delete succeeds and resumed if it fails.
+  const removeSurfaceAction = canvas.actions.removeSurface;
+  const removeSurface = useCallback(
+    (surfaceId: HiermarkSurfaceId) => {
+      const { childEdgesBySurface } = buildIndices(liveProps.current.props.branchEdges);
+      const ids = [surfaceId, ...collectDescendants(surfaceId, childEdgesBySurface)];
+      saves.suspend(ids);
+      void removeSurfaceAction(surfaceId).then((deleted) => {
+        if (deleted) saves.discard(ids);
+        else saves.unsuspend(ids);
+      });
+    },
+    [saves, removeSurfaceAction],
+  );
+
+  // Optimistic sibling order. A reorder is applied to what is RENDERED the
+  // moment the card is dropped and held until the host's props show it (or the
+  // operation fails) — otherwise the card snaps back to its old slot for the
+  // whole request + refetch and then jumps again.
+  const [optimistic, setOptimistic] = useState<OptimisticOrder | null>(null);
+  const optimisticSeq = useRef(0);
+  useEffect(() => {
+    if (!optimistic) return;
+    const current = siblingEdgeOrder(
+      props.branchEdges,
+      optimistic.fromSurfaceId,
+      optimistic.fromBlockId,
+    );
+    const sameSet =
+      current.length === optimistic.order.length &&
+      optimistic.order.every((id) => current.includes(id));
+    const caughtUp = sameSet && current.every((id, i) => id === optimistic.order[i]);
+    // Drop it when the props agree, when the sibling set changed under it, or
+    // when the host has answered and then handed over new edges (whatever they
+    // say is now the truth).
+    if (
+      caughtUp ||
+      !sameSet ||
+      (optimistic.settledEdges && optimistic.settledEdges !== props.branchEdges)
+    ) {
+      setOptimistic(null);
+    }
+  }, [optimistic, props.branchEdges]);
+  const columns = useMemo(
+    () => applyOptimisticOrder(canvas.columns as HiermarkCanvasColumn[], optimistic),
+    [canvas.columns, optimistic],
+  );
 
   // Hover target for connector "hover" mode, tracked via delegation on the root
   // so it costs nothing in the other modes.
@@ -666,11 +744,9 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // `hover` connectors would keep referencing a gone surface.
   useEffect(() => {
     if (!hovered) return;
-    const present = canvas.columns.some((c) =>
-      c.items.some((i) => i.surface.id === hovered.surfaceId),
-    );
+    const present = columns.some((c) => c.items.some((i) => i.surface.id === hovered.surfaceId));
     if (!present) setHovered(null);
-  }, [canvas.columns, hovered]);
+  }, [columns, hovered]);
 
   // A compact signature of the projected layout — connectors re-measure whenever
   // columns reshape, the active path moves, or edges change.
@@ -680,22 +756,25 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // doesn't re-observe every anchor.
   const geometryKey = useMemo(
     () =>
-      canvas.columns
+      columns
         .map((c) => c.items.map((i) => `${i.surface.id}:${i.displayMode}`).join(","))
         .join("|") +
       `#${props.branchEdges.map((e) => `${e.id}:${e.fromSurfaceId}>${e.toSurfaceId}`).join(",")}`,
-    [canvas.columns, props.branchEdges],
+    [columns, props.branchEdges],
   );
-  // Full reshape key: geometry + the active path (which changes which edges show
-  // and their state coloring) — drives the connector re-measure.
+  // Full reshape key: geometry + the active SURFACE (which changes which edges
+  // show and their state coloring) — drives the connector re-measure. The
+  // active block is not part of it: a caret move re-measures only when it
+  // changes the set of visible edges (the overlay tracks that itself), instead
+  // of re-querying every block element in the canvas on each move.
   const reshapeKey = useMemo(
-    () => `${geometryKey}#${canvas.activeSurfaceId}:${canvas.activeBlockId ?? ""}`,
-    [geometryKey, canvas.activeSurfaceId, canvas.activeBlockId],
+    () => `${geometryKey}#${canvas.activeSurfaceId}`,
+    [geometryKey, canvas.activeSurfaceId],
   );
 
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+    useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
+    useSensor(KeyboardSensor, KEYBOARD_SENSOR_OPTIONS),
   );
 
   // Canvas-level undo/redo for sibling reorders — the one topology op that's
@@ -706,26 +785,76 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const undoStack = useRef<ReorderHistory[]>([]);
   const redoStack = useRef<ReorderHistory[]>([]);
 
+  // Run a reorder: show it at once (optimistic), ask the host, and resolve
+  // with whether it committed.
+  const runReorder = (
+    fromSurfaceId: HiermarkSurfaceId,
+    fromBlockId: string,
+    order: string[],
+  ): Promise<boolean> => {
+    const seq = ++optimisticSeq.current;
+    setOptimistic({ seq, fromSurfaceId, fromBlockId, order });
+    return canvas.actions.reorderSiblings(fromSurfaceId, fromBlockId, order).then((ok) => {
+      if (!ok) {
+        // Rejected (or timed out): fall back to what the props say.
+        setOptimistic((prev) => (prev?.seq === seq ? null : prev));
+        return false;
+      }
+      // Committed. Keep showing the order until the props catch up (a host
+      // may apply the result a render after its handler resolves); if they
+      // never do, stop claiming an order the host does not hold.
+      setOptimistic((prev) =>
+        prev?.seq === seq ? { ...prev, settledEdges: liveProps.current.props.branchEdges } : prev,
+      );
+      setTimeout(() => setOptimistic((prev) => (prev?.seq === seq ? null : prev)), 1000);
+      return true;
+    });
+  };
+  /** The order a sibling group is currently DISPLAYED in. */
+  const displayedOrder = (fromSurfaceId: HiermarkSurfaceId, fromBlockId: string): string[] => {
+    const current = siblingEdgeOrder(props.branchEdges, fromSurfaceId, fromBlockId);
+    if (
+      optimistic &&
+      optimistic.fromSurfaceId === fromSurfaceId &&
+      optimistic.fromBlockId === fromBlockId &&
+      isPermutation(optimistic.order, current)
+    ) {
+      return optimistic.order;
+    }
+    return current;
+  };
+
   const applyHistory = (from: "undo" | "redo") => {
     const src = from === "undo" ? undoStack : redoStack;
     const dst = from === "undo" ? redoStack : undoStack;
-    const entry = src.current.pop();
+    // An entry is only replayable while it is an exact permutation of its
+    // sibling group: after a sibling was added or removed, replaying it would
+    // send the host a partial (or dangling) list. Such entries are dropped.
+    let entry = src.current.pop();
+    while (
+      entry &&
+      !isPermutation(
+        entry.order,
+        siblingEdgeOrder(props.branchEdges, entry.fromSurfaceId, entry.fromBlockId),
+      )
+    ) {
+      entry = src.current.pop();
+    }
     if (!entry) return false;
+    const replay = entry;
     const inverse: ReorderHistory = {
-      fromSurfaceId: entry.fromSurfaceId,
-      fromBlockId: entry.fromBlockId,
-      order: siblingEdgeOrder(props.branchEdges, entry.fromSurfaceId, entry.fromBlockId),
+      fromSurfaceId: replay.fromSurfaceId,
+      fromBlockId: replay.fromBlockId,
+      order: displayedOrder(replay.fromSurfaceId, replay.fromBlockId),
     };
     // Commit the stack bookkeeping only when the host handler succeeds — a
     // rejected reorder must leave both stacks exactly as they were (the entry
     // goes back, no inverse is recorded), so undo/redo can't desynchronize
     // from the actual topology.
-    void canvas.actions
-      .reorderSiblings(entry.fromSurfaceId, entry.fromBlockId, entry.order)
-      .then((ok) => {
-        if (ok) dst.current.push(inverse);
-        else src.current.push(entry);
-      });
+    void runReorder(replay.fromSurfaceId, replay.fromBlockId, replay.order).then((ok) => {
+      if (ok) dst.current.push(inverse);
+      else src.current.push(replay);
+    });
     return true;
   };
 
@@ -743,24 +872,23 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     ) {
       return;
     }
-    const group = siblingEdgeOrder(edges, activeEdge.fromSurfaceId, activeEdge.fromBlockId);
+    // Start from what the user SEES (an earlier reorder may still be pending).
+    const group = displayedOrder(activeEdge.fromSurfaceId, activeEdge.fromBlockId);
     const from = group.indexOf(String(active.id));
     const to = group.indexOf(String(over.id));
     if (from < 0 || to < 0) return;
     const ordered = arrayMove(group, from, to);
-    void canvas.actions
-      .reorderSiblings(activeEdge.fromSurfaceId, activeEdge.fromBlockId, ordered)
-      .then((ok) => {
-        // Record undo only for a reorder that actually committed; a fresh user
-        // action invalidates redo.
-        if (!ok) return;
-        undoStack.current.push({
-          fromSurfaceId: activeEdge.fromSurfaceId,
-          fromBlockId: activeEdge.fromBlockId,
-          order: group,
-        });
-        redoStack.current = [];
+    void runReorder(activeEdge.fromSurfaceId, activeEdge.fromBlockId, ordered).then((ok) => {
+      // Record undo only for a reorder that actually committed; a fresh user
+      // action invalidates redo.
+      if (!ok) return;
+      undoStack.current.push({
+        fromSurfaceId: activeEdge.fromSurfaceId,
+        fromBlockId: activeEdge.fromBlockId,
+        order: group,
       });
+      redoStack.current = [];
+    });
   };
 
   // Find a surface card by id without interpolating the id into a selector
@@ -806,18 +934,52 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     [props.branchEdges, surfaceEl, columnScroll],
   );
 
-  // Live snapshots read via a ref so the block-reveal can walk the block tree
-  // without re-firing the scroll on every (debounced) snapshot update.
+  // Live snapshots / edges read via refs so the reveal below can walk the block
+  // tree and the edges without re-running when either changes identity — a host
+  // that refetches after every save hands the canvas a new `branchEdges` array,
+  // and re-running the scroll for that yanked the view away from the caret.
   const snapshotsRef = useRef(canvas.snapshotsBySurfaceId);
   snapshotsRef.current = canvas.snapshotsBySurfaceId;
+  const edgesRef = useRef(props.branchEdges);
+  edgesRef.current = props.branchEdges;
+
+  // Bring an element into view HORIZONTALLY only, by scrolling the canvas root
+  // (its own horizontal scroller). Never touches a vertical scroll position:
+  // `scrollIntoView` scrolls every scrollable ancestor on both axes, which is
+  // what moved the text under the caret.
+  const scrollRootHorizontally = useCallback((el: HTMLElement, align: "start" | "nearest") => {
+    const root = rootRef.current;
+    if (!root) return;
+    const rootRect = root.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(root) : null;
+    const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0;
+    const padRight = style ? parseFloat(style.paddingRight) || 0 : 0;
+    const viewLeft = rootRect.left + padLeft;
+    const viewRight = rootRect.left + root.clientWidth - padRight;
+    let delta = 0;
+    if (align === "start") delta = rect.left - viewLeft;
+    else if (rect.left < viewLeft || rect.width > viewRight - viewLeft)
+      delta = rect.left - viewLeft;
+    else if (rect.right > viewRight) delta = rect.right - viewRight;
+    if (Math.abs(delta) < 1) return;
+    const left = root.scrollLeft + delta;
+    if (typeof root.scrollTo === "function") root.scrollTo({ left, behavior: scrollBehavior() });
+    else root.scrollLeft = left;
+  }, []);
 
   // Reveal the branch anchored at the *selected block* — or, if that block has no
   // branch of its own, the nearest ancestor block in its document that does (so
-  // selecting a paragraph under a branched heading scrolls that heading's child
-  // surface into view). Falls back to the surface's first child.
+  // selecting a paragraph under a branched heading brings that heading's child
+  // surface into view). A block with no branch in its ancestry reveals nothing:
+  // there is deliberately no "first child of the surface" fallback.
+  //
+  // The reveal never scrolls the shared vertical axis. With `columnScroll` the
+  // child's own column scrolls to it; otherwise only the horizontal position of
+  // the canvas changes.
   const revealBranchFromBlock = useCallback(
-    (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null) => {
-      const fromEdges = props.branchEdges.filter((e) => e.fromSurfaceId === surfaceId);
+    (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId) => {
+      const fromEdges = edgesRef.current.filter((e) => e.fromSurfaceId === surfaceId);
       if (!fromEdges.length) return;
       const snap = snapshotsRef.current[surfaceId];
       let bid: string | null = blockId;
@@ -825,40 +987,81 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       const seen = new Set<string>();
       while (bid && !seen.has(bid)) {
         seen.add(bid);
-        target = fromEdges.find((e) => e.fromBlockId === bid);
+        const current: string = bid;
+        target = fromEdges
+          .filter((e) => e.fromBlockId === current)
+          .sort((a, b) => a.order - b.order)[0];
         if (target) break;
-        bid = snap?.blocks[bid]?.parentId ?? null;
+        bid = snap?.blocks[current]?.parentId ?? null;
       }
-      const chosen = target ?? [...fromEdges].sort((a, b) => a.order - b.order)[0];
-      if (!chosen) return;
-      surfaceEl(chosen.toSurfaceId)?.scrollIntoView({
-        behavior: scrollBehavior(),
-        block: columnScroll ? "start" : "nearest",
-        inline: "nearest",
-      });
+      if (!target) return;
+      const el = surfaceEl(target.toSurfaceId);
+      if (!el) return;
+      if (columnScroll) {
+        const column = el.closest<HTMLElement>(".hiermark-column");
+        if (column) {
+          const top =
+            column.scrollTop + el.getBoundingClientRect().top - column.getBoundingClientRect().top;
+          if (typeof column.scrollTo === "function") {
+            column.scrollTo({ top, behavior: scrollBehavior() });
+          } else column.scrollTop = top;
+        }
+      }
+      scrollRootHorizontally(el, "nearest");
     },
-    [props.branchEdges, surfaceEl, columnScroll],
+    [surfaceEl, columnScroll, scrollRootHorizontally],
   );
 
-  // Auto-scroll the active surface to the start, then reveal the selected block's
-  // branch (or an ancestor block's) so moving the cursor guides you toward what
-  // that block branches into. Fires on block changes too, not just surface ones.
+  // Auto-scroll on activation. What runs depends on WHAT changed, tracked in a
+  // ref — not on the identity of the callbacks or of `branchEdges`:
+  //  - the active SURFACE changed: bring it to the start (left) of the canvas.
+  //    A surface that is already on screen vertically only moves horizontally
+  //    (the user usually just clicked into it); one that is entirely off screen
+  //    is scrolled into view on both axes.
+  //  - the active BLOCK changed: reveal that block's branch (see above). The
+  //    vertical position of the surface being edited is never touched.
+  // A surface activated before it is rendered (a just-created branch whose
+  // props have not landed) is retried once it appears, via `activeRendered`.
+  const revealedRef = useRef<{ surfaceId: HiermarkSurfaceId | null; blockId: string | null }>({
+    surfaceId: null,
+    blockId: null,
+  });
+  const activeRendered = columns.some((c) =>
+    c.items.some((i) => i.surface.id === canvas.activeSurfaceId),
+  );
   useEffect(() => {
-    if (!layout.autoScroll) return;
-    scrollSurfaceIntoView(canvas.activeSurfaceId);
-    // Only reveal a child branch when a concrete block is selected. With no
-    // selected block (e.g. on initial mount), revealBranchFromBlock falls back
-    // to the surface's first child and scrolls it into view, which on a narrow
-    // canvas pans the active/root surface off the left edge — so the root looks
-    // clipped and connectors appear to come from off-screen.
-    if (canvas.activeBlockId) {
-      revealBranchFromBlock(canvas.activeSurfaceId, canvas.activeBlockId);
+    if (!layout.autoScroll || !activeRendered) return;
+    const prev = revealedRef.current;
+    const surfaceId = canvas.activeSurfaceId;
+    const blockId = canvas.activeBlockId ?? null;
+    const surfaceChanged = prev.surfaceId !== surfaceId;
+    const blockChanged = surfaceChanged || prev.blockId !== blockId;
+    if (!blockChanged) return;
+    revealedRef.current = { surfaceId, blockId };
+    if (surfaceChanged) {
+      const el = surfaceEl(surfaceId);
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const rootRect = rootRef.current?.getBoundingClientRect();
+        const viewTop = Math.max(rootRect?.top ?? 0, 0);
+        const viewBottom = Math.min(
+          rootRect?.bottom ?? Number.POSITIVE_INFINITY,
+          typeof window !== "undefined" ? window.innerHeight : Number.POSITIVE_INFINITY,
+        );
+        const onScreen = rect.bottom > viewTop && rect.top < viewBottom;
+        if (onScreen) scrollRootHorizontally(el, "start");
+        else scrollSurfaceIntoView(surfaceId);
+      }
     }
+    if (blockId) revealBranchFromBlock(surfaceId, blockId);
   }, [
     canvas.activeSurfaceId,
     canvas.activeBlockId,
+    activeRendered,
     layout.autoScroll,
+    surfaceEl,
     scrollSurfaceIntoView,
+    scrollRootHorizontally,
     revealBranchFromBlock,
   ]);
 
@@ -887,10 +1090,60 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const focusEditor = useCallback(
     (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null) => {
       const handle = editorHandlesRef.current.get(surfaceId);
-      if (handle) focusHandle(handle, blockId);
-      else pendingFocusRef.current = { surfaceId, blockId };
+      if (handle) {
+        pendingFocusRef.current = null;
+        focusHandle(handle, blockId);
+      } else pendingFocusRef.current = { surfaceId, blockId };
     },
     [focusHandle],
+  );
+  // A parked focus request is a promise to move focus "when that editor
+  // mounts" — it must not outlive the user's intent. It expires when:
+  //  - focus moves anywhere else in the meantime (the user clicked a title
+  //    input while the editor was still connecting; a host focused its own
+  //    control), or
+  //  - a different surface becomes active.
+  // Otherwise a late-mounting editor yanked focus out of whatever the user was
+  // typing into.
+  useEffect(() => {
+    const doc = rootRef.current?.ownerDocument;
+    if (!doc) return;
+    const onFocusIn = () => {
+      pendingFocusRef.current = null;
+    };
+    doc.addEventListener("focusin", onFocusIn);
+    return () => doc.removeEventListener("focusin", onFocusIn);
+  }, []);
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (pending && pending.surfaceId !== canvas.activeSurfaceId) pendingFocusRef.current = null;
+  }, [canvas.activeSurfaceId]);
+
+  // After a create action activates a new surface, put the caret in it (parked
+  // until its editor mounts) so the user can type straight away — unless the
+  // host opted out or has already put focus in a control of its own.
+  const focusCreatedRef = useRef(behavior.focusCreatedSurface);
+  focusCreatedRef.current = behavior.focusCreatedSurface;
+  const createAndFocus = useCallback(
+    (sourceSurfaceId: HiermarkSurfaceId, created: Promise<HiermarkSurfaceId | null>) => {
+      void created.then((surfaceId) => {
+        if (!surfaceId || focusCreatedRef.current !== "editor") return;
+        const doc = rootRef.current?.ownerDocument;
+        const focused = doc?.activeElement as HTMLElement | null | undefined;
+        if (
+          focused &&
+          focused !== doc?.body &&
+          focused.matches?.(
+            "input, textarea, select, [contenteditable]:not([contenteditable='false'])",
+          ) &&
+          !surfaceEl(sourceSurfaceId)?.contains(focused)
+        ) {
+          return; // the host (or the user) already put focus somewhere deliberate
+        }
+        focusEditor(surfaceId, null);
+      });
+    },
+    [focusEditor, surfaceEl],
   );
   const registerHandle = useCallback(
     (surfaceId: HiermarkSurfaceId, handle: HiermarkEditorHandle | null) => {
@@ -933,9 +1186,23 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       // Surface the per-surface editor handle the canvas already tracks (used
       // internally for focusBlock). Null when that surface isn't mounted.
       getSurfaceEditor: (id) => editorHandlesRef.current.get(id) ?? null,
+      flush: (id, options) => saves.flush(id, options),
+      isDirty: (id) => saves.isDirty(id),
+      getSaveState: (id) => saves.getState(id),
     });
-  }, [onReady, focusEditor]);
+  }, [onReady, focusEditor, saves]);
 
+  // Sibling groups per column, computed once per projection: dnd-kit's
+  // SortableContext re-renders every sortable inside it when its `items` array
+  // changes identity, so a fresh array per render would defeat the memoized
+  // surfaces.
+  const groupsByColumn = useMemo(() => new Map(columns.map((c) => [c, groupColumn(c)])), [columns]);
+  const slots = props.slots as HiermarkCanvasSlots | undefined;
+  const canDelete = behavior.enableSurfaceDeletion && !!props.handlers.deleteSurface;
+  const branchPolicy: HiermarkBranchPolicy =
+    behavior.enableBranchCreation && props.handlers.createSurfaceFromBlock
+      ? behavior.branchPolicy
+      : NO_BRANCH;
   const reorderEnabled = behavior.enableSurfaceReorder && !!props.handlers.reorderBranchSiblings;
   const canAddSibling =
     behavior.enableSiblingBranchCreation && !!props.handlers.createSiblingSurface;
@@ -943,8 +1210,8 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const ColumnHeader = props.slots?.ColumnHeader;
   const EmptyColumn = props.slots?.EmptyColumn;
   const EmptyCanvas = props.slots?.EmptyCanvas;
-  const hasSurfaces = canvas.columns.some((c) => c.items.length > 0);
-  const firstDetachedDepth = canvas.columns.find((c) => c.detached)?.depth ?? null;
+  const hasSurfaces = columns.some((c) => c.items.length > 0);
+  const firstDetachedDepth = columns.find((c) => c.detached)?.depth ?? null;
   const pendingCount = canvas.pendingSurfaceIds.size;
   if (!props.surfaces[props.rootSurfaceId]) {
     devWarn(
@@ -965,7 +1232,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // Keyboard navigation across surfaces/columns (spec §9.1). Alt+Arrows move
   // along the path and among same-column siblings.
   const navigate = (dir: "left" | "right" | "up" | "down") => {
-    const cols = canvas.columns;
+    const cols = columns;
     const active = canvas.activeSurfaceId;
     let colIdx = -1;
     let itemIdx = -1;
@@ -1128,7 +1395,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         onMouseOver={onPointerOver}
         onMouseLeave={() => hovered && setHovered(null)}
       >
-        {canvas.columns.map((column) => {
+        {columns.map((column) => {
           // The active column widens to expandedColumnWidth when activeColumnMode
           // is "expanded" (so the focused level gets more room).
           const isActiveColumn =
@@ -1162,7 +1429,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
               {column.items.length === 0 && EmptyColumn ? (
                 <EmptyColumn depth={column.depth} />
               ) : (
-                groupColumn(column).map((group) => {
+                (groupsByColumn.get(column) ?? []).map((group) => {
                   const sortable = reorderEnabled && group.items.length > 1;
                   const anchor = group.items[0]?.incomingEdge;
                   // A rail of insert points renders only for real sibling groups
@@ -1186,17 +1453,20 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
                       siblingCount={group.items.length}
                       isAppend={isAppend}
                       onAddSibling={() =>
-                        void canvas.actions.addSibling(anchor!.fromSurfaceId, anchor!.fromBlockId, {
-                          insertOrder,
-                          ...(afterEdgeId ? { afterEdgeId } : {}),
-                        })
+                        createAndFocus(
+                          anchor!.fromSurfaceId,
+                          canvas.actions.addSibling(anchor!.fromSurfaceId, anchor!.fromBlockId, {
+                            insertOrder,
+                            ...(afterEdgeId ? { afterEdgeId } : {}),
+                          }),
+                        )
                       }
                     />
                   );
                   return (
                     <SortableContext
                       key={group.key}
-                      items={group.items.map((i) => i.incomingEdge?.id ?? i.surface.id)}
+                      items={group.sortableIds}
                       strategy={verticalListSortingStrategy}
                     >
                       {GroupHeader && anchor && (
@@ -1227,11 +1497,36 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
                         <Fragment key={item.surface.id}>
                           <SurfaceItem
                             item={item as HiermarkCanvasItem}
-                            canvas={canvas}
-                            props={props as HiermarkCanvasProps}
+                            actions={canvas.actions}
+                            collapsed={canvas.collapsedSurfaceIds.has(item.surface.id)}
+                            pending={canvas.pendingSurfaceIds.has(item.surface.id)}
+                            activeBlockId={
+                              item.surface.id === canvas.activeSurfaceId
+                                ? canvas.activeBlockId
+                                : null
+                            }
+                            snapshot={
+                              item.displayMode === "expanded"
+                                ? undefined
+                                : canvas.snapshotsBySurfaceId[item.surface.id]
+                            }
+                            Frame={slots?.SurfaceFrame}
+                            HeaderSlot={slots?.SurfaceHeader}
+                            PreviewSlot={slots?.SurfacePreview}
+                            BodySlot={slots?.SurfaceBody}
+                            canDelete={canDelete}
+                            canAddSibling={canAddSibling}
+                            branchPolicy={branchPolicy}
+                            editorDefaults={props.editorDefaults}
+                            editorProps={props.editorProps as HiermarkCanvasProps["editorProps"]}
+                            annotationRegistry={props.annotationRegistry}
+                            annotationContext={props.annotationContext}
                             registerHandle={registerHandle}
+                            saves={saves}
+                            removeSurface={removeSurface}
                             branchChildren={childrenBySurface.get(item.surface.id) ?? NO_CHILDREN}
                             focusEditor={focusEditor}
+                            createAndFocus={createAndFocus}
                             sortable={sortable}
                             depth={column.depth}
                             posinset={
