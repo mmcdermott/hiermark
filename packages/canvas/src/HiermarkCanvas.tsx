@@ -806,18 +806,52 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     [props.branchEdges, surfaceEl, columnScroll],
   );
 
-  // Live snapshots read via a ref so the block-reveal can walk the block tree
-  // without re-firing the scroll on every (debounced) snapshot update.
+  // Live snapshots / edges read via refs so the reveal below can walk the block
+  // tree and the edges without re-running when either changes identity — a host
+  // that refetches after every save hands the canvas a new `branchEdges` array,
+  // and re-running the scroll for that yanked the view away from the caret.
   const snapshotsRef = useRef(canvas.snapshotsBySurfaceId);
   snapshotsRef.current = canvas.snapshotsBySurfaceId;
+  const edgesRef = useRef(props.branchEdges);
+  edgesRef.current = props.branchEdges;
+
+  // Bring an element into view HORIZONTALLY only, by scrolling the canvas root
+  // (its own horizontal scroller). Never touches a vertical scroll position:
+  // `scrollIntoView` scrolls every scrollable ancestor on both axes, which is
+  // what moved the text under the caret.
+  const scrollRootHorizontally = useCallback((el: HTMLElement, align: "start" | "nearest") => {
+    const root = rootRef.current;
+    if (!root) return;
+    const rootRect = root.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(root) : null;
+    const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0;
+    const padRight = style ? parseFloat(style.paddingRight) || 0 : 0;
+    const viewLeft = rootRect.left + padLeft;
+    const viewRight = rootRect.left + root.clientWidth - padRight;
+    let delta = 0;
+    if (align === "start") delta = rect.left - viewLeft;
+    else if (rect.left < viewLeft || rect.width > viewRight - viewLeft)
+      delta = rect.left - viewLeft;
+    else if (rect.right > viewRight) delta = rect.right - viewRight;
+    if (Math.abs(delta) < 1) return;
+    const left = root.scrollLeft + delta;
+    if (typeof root.scrollTo === "function") root.scrollTo({ left, behavior: scrollBehavior() });
+    else root.scrollLeft = left;
+  }, []);
 
   // Reveal the branch anchored at the *selected block* — or, if that block has no
   // branch of its own, the nearest ancestor block in its document that does (so
-  // selecting a paragraph under a branched heading scrolls that heading's child
-  // surface into view). Falls back to the surface's first child.
+  // selecting a paragraph under a branched heading brings that heading's child
+  // surface into view). A block with no branch in its ancestry reveals nothing:
+  // there is deliberately no "first child of the surface" fallback.
+  //
+  // The reveal never scrolls the shared vertical axis. With `columnScroll` the
+  // child's own column scrolls to it; otherwise only the horizontal position of
+  // the canvas changes.
   const revealBranchFromBlock = useCallback(
-    (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId | null) => {
-      const fromEdges = props.branchEdges.filter((e) => e.fromSurfaceId === surfaceId);
+    (surfaceId: HiermarkSurfaceId, blockId: HiermarkBlockId) => {
+      const fromEdges = edgesRef.current.filter((e) => e.fromSurfaceId === surfaceId);
       if (!fromEdges.length) return;
       const snap = snapshotsRef.current[surfaceId];
       let bid: string | null = blockId;
@@ -825,40 +859,81 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       const seen = new Set<string>();
       while (bid && !seen.has(bid)) {
         seen.add(bid);
-        target = fromEdges.find((e) => e.fromBlockId === bid);
+        const current: string = bid;
+        target = fromEdges
+          .filter((e) => e.fromBlockId === current)
+          .sort((a, b) => a.order - b.order)[0];
         if (target) break;
-        bid = snap?.blocks[bid]?.parentId ?? null;
+        bid = snap?.blocks[current]?.parentId ?? null;
       }
-      const chosen = target ?? [...fromEdges].sort((a, b) => a.order - b.order)[0];
-      if (!chosen) return;
-      surfaceEl(chosen.toSurfaceId)?.scrollIntoView({
-        behavior: scrollBehavior(),
-        block: columnScroll ? "start" : "nearest",
-        inline: "nearest",
-      });
+      if (!target) return;
+      const el = surfaceEl(target.toSurfaceId);
+      if (!el) return;
+      if (columnScroll) {
+        const column = el.closest<HTMLElement>(".hiermark-column");
+        if (column) {
+          const top =
+            column.scrollTop + el.getBoundingClientRect().top - column.getBoundingClientRect().top;
+          if (typeof column.scrollTo === "function") {
+            column.scrollTo({ top, behavior: scrollBehavior() });
+          } else column.scrollTop = top;
+        }
+      }
+      scrollRootHorizontally(el, "nearest");
     },
-    [props.branchEdges, surfaceEl, columnScroll],
+    [surfaceEl, columnScroll, scrollRootHorizontally],
   );
 
-  // Auto-scroll the active surface to the start, then reveal the selected block's
-  // branch (or an ancestor block's) so moving the cursor guides you toward what
-  // that block branches into. Fires on block changes too, not just surface ones.
+  // Auto-scroll on activation. What runs depends on WHAT changed, tracked in a
+  // ref — not on the identity of the callbacks or of `branchEdges`:
+  //  - the active SURFACE changed: bring it to the start (left) of the canvas.
+  //    A surface that is already on screen vertically only moves horizontally
+  //    (the user usually just clicked into it); one that is entirely off screen
+  //    is scrolled into view on both axes.
+  //  - the active BLOCK changed: reveal that block's branch (see above). The
+  //    vertical position of the surface being edited is never touched.
+  // A surface activated before it is rendered (a just-created branch whose
+  // props have not landed) is retried once it appears, via `activeRendered`.
+  const revealedRef = useRef<{ surfaceId: HiermarkSurfaceId | null; blockId: string | null }>({
+    surfaceId: null,
+    blockId: null,
+  });
+  const activeRendered = canvas.columns.some((c) =>
+    c.items.some((i) => i.surface.id === canvas.activeSurfaceId),
+  );
   useEffect(() => {
-    if (!layout.autoScroll) return;
-    scrollSurfaceIntoView(canvas.activeSurfaceId);
-    // Only reveal a child branch when a concrete block is selected. With no
-    // selected block (e.g. on initial mount), revealBranchFromBlock falls back
-    // to the surface's first child and scrolls it into view, which on a narrow
-    // canvas pans the active/root surface off the left edge — so the root looks
-    // clipped and connectors appear to come from off-screen.
-    if (canvas.activeBlockId) {
-      revealBranchFromBlock(canvas.activeSurfaceId, canvas.activeBlockId);
+    if (!layout.autoScroll || !activeRendered) return;
+    const prev = revealedRef.current;
+    const surfaceId = canvas.activeSurfaceId;
+    const blockId = canvas.activeBlockId ?? null;
+    const surfaceChanged = prev.surfaceId !== surfaceId;
+    const blockChanged = surfaceChanged || prev.blockId !== blockId;
+    if (!blockChanged) return;
+    revealedRef.current = { surfaceId, blockId };
+    if (surfaceChanged) {
+      const el = surfaceEl(surfaceId);
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const rootRect = rootRef.current?.getBoundingClientRect();
+        const viewTop = Math.max(rootRect?.top ?? 0, 0);
+        const viewBottom = Math.min(
+          rootRect?.bottom ?? Number.POSITIVE_INFINITY,
+          typeof window !== "undefined" ? window.innerHeight : Number.POSITIVE_INFINITY,
+        );
+        const onScreen = rect.bottom > viewTop && rect.top < viewBottom;
+        if (onScreen) scrollRootHorizontally(el, "start");
+        else scrollSurfaceIntoView(surfaceId);
+      }
     }
+    if (blockId) revealBranchFromBlock(surfaceId, blockId);
   }, [
     canvas.activeSurfaceId,
     canvas.activeBlockId,
+    activeRendered,
     layout.autoScroll,
+    surfaceEl,
     scrollSurfaceIntoView,
+    scrollRootHorizontally,
     revealBranchFromBlock,
   ]);
 
