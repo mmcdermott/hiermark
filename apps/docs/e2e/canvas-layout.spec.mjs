@@ -9,6 +9,20 @@ test.use({ viewport: { width: 1366, height: 768 } });
 const canvas = ".hiermark-canvas";
 const surface = (id) => `.hiermark-surface[data-surface-id="${id}"]`;
 
+/** Drag a surface by its handle until the pointer sits on another surface. */
+async function dragOnto(page, fromId, toId) {
+  const handle = page.locator(`${surface(fromId)} .hiermark-surface-drag`);
+  const from = await handle.boundingBox();
+  const target = await page.locator(surface(toId)).boundingBox();
+  const x = from.x + from.width / 2;
+  const y0 = from.y + from.height / 2;
+  const y1 = target.y + target.height / 2 + 6;
+  await page.mouse.move(x, y0);
+  await page.mouse.down();
+  for (let i = 1; i <= 12; i++) await page.mouse.move(x, y0 + ((y1 - y0) * i) / 12);
+  await page.mouse.up();
+}
+
 async function open(page, query = "") {
   await page.goto(`?fixture=canvas${query}`, { waitUntil: "networkidle" });
   await page.waitForSelector(`${surface("s_root")} .tiptap`);
@@ -130,4 +144,79 @@ test("a slow branch creation does not lock the surface being typed in (#115)", a
 
   await page.locator(surface("s_new0")).waitFor();
   await expect(root).not.toHaveAttribute("aria-busy", "true");
+});
+
+test("drag-reorder lands immediately and stays while the host is still saving (#116)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=siblings&delay=1500");
+  const order = () =>
+    page.evaluate(() =>
+      [
+        ...document.querySelectorAll(".hiermark-column")[1].querySelectorAll(".hiermark-surface"),
+      ].map((el) => el.getAttribute("data-surface-id")),
+    );
+  expect(await order()).toEqual(["s_a", "s_b", "s_c"]);
+
+  // Drag Alpha's handle down onto Beta.
+  await dragOnto(page, "s_a", "s_b");
+
+  // The host needs 1.5 s. The card must already sit in its new slot — not snap
+  // back to the old one until the refetch lands.
+  await page.waitForTimeout(350);
+  expect(await order()).toEqual(["s_b", "s_a", "s_c"]);
+  await expect(page.locator(surface("s_root"))).toHaveAttribute("aria-busy", "true");
+  await page.waitForTimeout(500);
+  expect(await order()).toEqual(["s_b", "s_a", "s_c"]);
+
+  // And it is still there once the host has answered.
+  await expect(page.locator(surface("s_root"))).not.toHaveAttribute("aria-busy", "true");
+  expect(await order()).toEqual(["s_b", "s_a", "s_c"]);
+});
+
+test("reorder undo never sends a partial sibling list after a sibling was added (#119)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=siblings&delay=50");
+  const order = () =>
+    page.evaluate(() =>
+      [
+        ...document.querySelectorAll(".hiermark-column")[1].querySelectorAll(".hiermark-surface"),
+      ].map((el) => el.getAttribute("data-surface-id")),
+    );
+  const drag = (fromId, toId) => dragOnto(page, fromId, toId);
+  const reorders = () => page.evaluate(() => window.__reorders ?? []);
+  const undo = async () => {
+    // Undo is recorded when the host has answered, not when it was asked.
+    await expect(page.locator(surface("s_root"))).not.toHaveAttribute("aria-busy", "true");
+    await page.locator(canvas).focus();
+    await page.keyboard.press("Control+z");
+  };
+
+  // Reorder, then undo: undo replays the previous order through the host.
+  await drag("s_a", "s_b");
+  await expect.poll(order).toEqual(["s_b", "s_a", "s_c"]);
+  await expect.poll(reorders).toHaveLength(1);
+  await undo();
+  await expect.poll(order).toEqual(["s_a", "s_b", "s_c"]);
+  expect(await reorders()).toEqual([
+    ["e_b", "e_a", "e_c"],
+    ["e_a", "e_b", "e_c"],
+  ]);
+
+  // Reorder again, then ADD a sibling: the recorded order is now one short.
+  await drag("s_a", "s_b");
+  await expect.poll(reorders).toHaveLength(3);
+  // (dnd-kit swallows a click in the first moments after a drop: let it settle.)
+  await expect(page.locator(surface("s_root"))).not.toHaveAttribute("aria-busy", "true");
+  await page.waitForTimeout(150);
+  await page.locator(".hiermark-add-sibling").last().click();
+  await expect.poll(async () => (await order()).length).toBe(4);
+  const before = await order();
+
+  await undo();
+  await page.waitForTimeout(400);
+  // The stale entry is dropped: nothing is sent, nothing moves.
+  expect(await reorders()).toHaveLength(3);
+  expect(await order()).toEqual(before);
 });

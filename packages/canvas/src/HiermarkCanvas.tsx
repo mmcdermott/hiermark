@@ -163,6 +163,11 @@ function buildChildrenBySurface(
 
 const NO_CHILDREN: Record<string, HiermarkBranchChildSummary[]> = {};
 
+/** Whether `a` holds exactly the members of `b` (any order, no duplicates). */
+function isPermutation(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && new Set(a).size === a.length && a.every((id) => b.includes(id));
+}
+
 // Module-level so the dnd-kit sensors (memoized on their options object) keep
 // one identity: inline options rebuilt the sensors on every canvas render,
 // which re-rendered every sortable surface through dnd-kit's context.
@@ -594,6 +599,47 @@ function groupColumn(column: HiermarkCanvasColumn): ColumnGroup[] {
   }));
 }
 
+/** A sibling order shown ahead of the host's props (see `optimistic` below). */
+interface OptimisticOrder {
+  seq: number;
+  fromSurfaceId: HiermarkSurfaceId;
+  fromBlockId: string;
+  /** Edge ids of the whole sibling group, in the order to display. */
+  order: string[];
+  /** The `branchEdges` array current when the host handler resolved. */
+  settledEdges?: readonly unknown[];
+}
+
+/** Re-sequence one sibling group's items inside its column, in place of the
+ * slots the group already occupies. Returns the input when nothing applies. */
+function applyOptimisticOrder(
+  columns: HiermarkCanvasColumn[],
+  optimistic: OptimisticOrder | null,
+): HiermarkCanvasColumn[] {
+  if (!optimistic) return columns;
+  const rank = new Map(optimistic.order.map((id, i) => [id, i]));
+  const inGroup = (item: HiermarkCanvasItem) =>
+    item.incomingEdge?.fromSurfaceId === optimistic.fromSurfaceId &&
+    item.incomingEdge.fromBlockId === optimistic.fromBlockId &&
+    rank.has(item.incomingEdge.id);
+  return columns.map((column) => {
+    const slots: number[] = [];
+    column.items.forEach((item, i) => {
+      if (inGroup(item)) slots.push(i);
+    });
+    if (slots.length < 2) return column;
+    const sorted = slots
+      .map((i) => column.items[i]!)
+      .sort((a, b) => rank.get(a.incomingEdge!.id)! - rank.get(b.incomingEdge!.id)!);
+    if (sorted.every((item, n) => item === column.items[slots[n]!])) return column;
+    const items = [...column.items];
+    slots.forEach((slot, n) => {
+      items[slot] = sorted[n]!;
+    });
+    return { ...column, items };
+  });
+}
+
 /**
  * Renders a 2D canvas of editable surfaces linked by branch edges. The active
  * surface mounts a full {@link HiermarkEditor}; others render compact previews.
@@ -662,6 +708,39 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     [saves, removeSurfaceAction],
   );
 
+  // Optimistic sibling order. A reorder is applied to what is RENDERED the
+  // moment the card is dropped and held until the host's props show it (or the
+  // operation fails) — otherwise the card snaps back to its old slot for the
+  // whole request + refetch and then jumps again.
+  const [optimistic, setOptimistic] = useState<OptimisticOrder | null>(null);
+  const optimisticSeq = useRef(0);
+  useEffect(() => {
+    if (!optimistic) return;
+    const current = siblingEdgeOrder(
+      props.branchEdges,
+      optimistic.fromSurfaceId,
+      optimistic.fromBlockId,
+    );
+    const sameSet =
+      current.length === optimistic.order.length &&
+      optimistic.order.every((id) => current.includes(id));
+    const caughtUp = sameSet && current.every((id, i) => id === optimistic.order[i]);
+    // Drop it when the props agree, when the sibling set changed under it, or
+    // when the host has answered and then handed over new edges (whatever they
+    // say is now the truth).
+    if (
+      caughtUp ||
+      !sameSet ||
+      (optimistic.settledEdges && optimistic.settledEdges !== props.branchEdges)
+    ) {
+      setOptimistic(null);
+    }
+  }, [optimistic, props.branchEdges]);
+  const columns = useMemo(
+    () => applyOptimisticOrder(canvas.columns as HiermarkCanvasColumn[], optimistic),
+    [canvas.columns, optimistic],
+  );
+
   // Hover target for connector "hover" mode, tracked via delegation on the root
   // so it costs nothing in the other modes.
   const [hovered, setHovered] = useState<HiermarkHoverTarget | null>(null);
@@ -686,11 +765,9 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // `hover` connectors would keep referencing a gone surface.
   useEffect(() => {
     if (!hovered) return;
-    const present = canvas.columns.some((c) =>
-      c.items.some((i) => i.surface.id === hovered.surfaceId),
-    );
+    const present = columns.some((c) => c.items.some((i) => i.surface.id === hovered.surfaceId));
     if (!present) setHovered(null);
-  }, [canvas.columns, hovered]);
+  }, [columns, hovered]);
 
   // A compact signature of the projected layout — connectors re-measure whenever
   // columns reshape, the active path moves, or edges change.
@@ -700,11 +777,11 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // doesn't re-observe every anchor.
   const geometryKey = useMemo(
     () =>
-      canvas.columns
+      columns
         .map((c) => c.items.map((i) => `${i.surface.id}:${i.displayMode}`).join(","))
         .join("|") +
       `#${props.branchEdges.map((e) => `${e.id}:${e.fromSurfaceId}>${e.toSurfaceId}`).join(",")}`,
-    [canvas.columns, props.branchEdges],
+    [columns, props.branchEdges],
   );
   // Full reshape key: geometry + the active SURFACE (which changes which edges
   // show and their state coloring) — drives the connector re-measure. The
@@ -729,26 +806,76 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const undoStack = useRef<ReorderHistory[]>([]);
   const redoStack = useRef<ReorderHistory[]>([]);
 
+  // Run a reorder: show it at once (optimistic), ask the host, and resolve
+  // with whether it committed.
+  const runReorder = (
+    fromSurfaceId: HiermarkSurfaceId,
+    fromBlockId: string,
+    order: string[],
+  ): Promise<boolean> => {
+    const seq = ++optimisticSeq.current;
+    setOptimistic({ seq, fromSurfaceId, fromBlockId, order });
+    return canvas.actions.reorderSiblings(fromSurfaceId, fromBlockId, order).then((ok) => {
+      if (!ok) {
+        // Rejected (or timed out): fall back to what the props say.
+        setOptimistic((prev) => (prev?.seq === seq ? null : prev));
+        return false;
+      }
+      // Committed. Keep showing the order until the props catch up (a host
+      // may apply the result a render after its handler resolves); if they
+      // never do, stop claiming an order the host does not hold.
+      setOptimistic((prev) =>
+        prev?.seq === seq ? { ...prev, settledEdges: liveProps.current.props.branchEdges } : prev,
+      );
+      setTimeout(() => setOptimistic((prev) => (prev?.seq === seq ? null : prev)), 1000);
+      return true;
+    });
+  };
+  /** The order a sibling group is currently DISPLAYED in. */
+  const displayedOrder = (fromSurfaceId: HiermarkSurfaceId, fromBlockId: string): string[] => {
+    const current = siblingEdgeOrder(props.branchEdges, fromSurfaceId, fromBlockId);
+    if (
+      optimistic &&
+      optimistic.fromSurfaceId === fromSurfaceId &&
+      optimistic.fromBlockId === fromBlockId &&
+      isPermutation(optimistic.order, current)
+    ) {
+      return optimistic.order;
+    }
+    return current;
+  };
+
   const applyHistory = (from: "undo" | "redo") => {
     const src = from === "undo" ? undoStack : redoStack;
     const dst = from === "undo" ? redoStack : undoStack;
-    const entry = src.current.pop();
+    // An entry is only replayable while it is an exact permutation of its
+    // sibling group: after a sibling was added or removed, replaying it would
+    // send the host a partial (or dangling) list. Such entries are dropped.
+    let entry = src.current.pop();
+    while (
+      entry &&
+      !isPermutation(
+        entry.order,
+        siblingEdgeOrder(props.branchEdges, entry.fromSurfaceId, entry.fromBlockId),
+      )
+    ) {
+      entry = src.current.pop();
+    }
     if (!entry) return false;
+    const replay = entry;
     const inverse: ReorderHistory = {
-      fromSurfaceId: entry.fromSurfaceId,
-      fromBlockId: entry.fromBlockId,
-      order: siblingEdgeOrder(props.branchEdges, entry.fromSurfaceId, entry.fromBlockId),
+      fromSurfaceId: replay.fromSurfaceId,
+      fromBlockId: replay.fromBlockId,
+      order: displayedOrder(replay.fromSurfaceId, replay.fromBlockId),
     };
     // Commit the stack bookkeeping only when the host handler succeeds — a
     // rejected reorder must leave both stacks exactly as they were (the entry
     // goes back, no inverse is recorded), so undo/redo can't desynchronize
     // from the actual topology.
-    void canvas.actions
-      .reorderSiblings(entry.fromSurfaceId, entry.fromBlockId, entry.order)
-      .then((ok) => {
-        if (ok) dst.current.push(inverse);
-        else src.current.push(entry);
-      });
+    void runReorder(replay.fromSurfaceId, replay.fromBlockId, replay.order).then((ok) => {
+      if (ok) dst.current.push(inverse);
+      else src.current.push(replay);
+    });
     return true;
   };
 
@@ -766,24 +893,23 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     ) {
       return;
     }
-    const group = siblingEdgeOrder(edges, activeEdge.fromSurfaceId, activeEdge.fromBlockId);
+    // Start from what the user SEES (an earlier reorder may still be pending).
+    const group = displayedOrder(activeEdge.fromSurfaceId, activeEdge.fromBlockId);
     const from = group.indexOf(String(active.id));
     const to = group.indexOf(String(over.id));
     if (from < 0 || to < 0) return;
     const ordered = arrayMove(group, from, to);
-    void canvas.actions
-      .reorderSiblings(activeEdge.fromSurfaceId, activeEdge.fromBlockId, ordered)
-      .then((ok) => {
-        // Record undo only for a reorder that actually committed; a fresh user
-        // action invalidates redo.
-        if (!ok) return;
-        undoStack.current.push({
-          fromSurfaceId: activeEdge.fromSurfaceId,
-          fromBlockId: activeEdge.fromBlockId,
-          order: group,
-        });
-        redoStack.current = [];
+    void runReorder(activeEdge.fromSurfaceId, activeEdge.fromBlockId, ordered).then((ok) => {
+      // Record undo only for a reorder that actually committed; a fresh user
+      // action invalidates redo.
+      if (!ok) return;
+      undoStack.current.push({
+        fromSurfaceId: activeEdge.fromSurfaceId,
+        fromBlockId: activeEdge.fromBlockId,
+        order: group,
       });
+      redoStack.current = [];
+    });
   };
 
   // Find a surface card by id without interpolating the id into a selector
@@ -921,7 +1047,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     surfaceId: null,
     blockId: null,
   });
-  const activeRendered = canvas.columns.some((c) =>
+  const activeRendered = columns.some((c) =>
     c.items.some((i) => i.surface.id === canvas.activeSurfaceId),
   );
   useEffect(() => {
@@ -1091,10 +1217,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // SortableContext re-renders every sortable inside it when its `items` array
   // changes identity, so a fresh array per render would defeat the memoized
   // surfaces.
-  const groupsByColumn = useMemo(
-    () => new Map(canvas.columns.map((c) => [c, groupColumn(c as HiermarkCanvasColumn)])),
-    [canvas.columns],
-  );
+  const groupsByColumn = useMemo(() => new Map(columns.map((c) => [c, groupColumn(c)])), [columns]);
   const slots = props.slots as HiermarkCanvasSlots | undefined;
   const canDelete = behavior.enableSurfaceDeletion && !!props.handlers.deleteSurface;
   const branchPolicy: HiermarkBranchPolicy =
@@ -1108,8 +1231,8 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   const ColumnHeader = props.slots?.ColumnHeader;
   const EmptyColumn = props.slots?.EmptyColumn;
   const EmptyCanvas = props.slots?.EmptyCanvas;
-  const hasSurfaces = canvas.columns.some((c) => c.items.length > 0);
-  const firstDetachedDepth = canvas.columns.find((c) => c.detached)?.depth ?? null;
+  const hasSurfaces = columns.some((c) => c.items.length > 0);
+  const firstDetachedDepth = columns.find((c) => c.detached)?.depth ?? null;
   const pendingCount = canvas.pendingSurfaceIds.size;
   if (!props.surfaces[props.rootSurfaceId]) {
     devWarn(
@@ -1130,7 +1253,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // Keyboard navigation across surfaces/columns (spec §9.1). Alt+Arrows move
   // along the path and among same-column siblings.
   const navigate = (dir: "left" | "right" | "up" | "down") => {
-    const cols = canvas.columns;
+    const cols = columns;
     const active = canvas.activeSurfaceId;
     let colIdx = -1;
     let itemIdx = -1;
@@ -1293,7 +1416,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         onMouseOver={onPointerOver}
         onMouseLeave={() => hovered && setHovered(null)}
       >
-        {canvas.columns.map((column) => {
+        {columns.map((column) => {
           // The active column widens to expandedColumnWidth when activeColumnMode
           // is "expanded" (so the focused level gets more room).
           const isActiveColumn =

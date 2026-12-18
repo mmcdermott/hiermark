@@ -149,7 +149,29 @@ export function CanvasE2EFixture() {
         setEdges((e) => [...e, created]);
         return { surface, edge: created, activate: true };
       },
+      createSiblingSurface: async (event) => {
+        const n = counter.current++;
+        const id = `s_sib${n}`;
+        const surface = child(id, `Sibling ${n}`);
+        const created: HiermarkBranchEdge = {
+          id: `e_sib${n}`,
+          fromSurfaceId: event.fromSurfaceId,
+          fromBlockId: event.fromBlockId,
+          toSurfaceId: id,
+          order: event.order ?? 0,
+        };
+        const shift = event.shiftedSiblingOrders ?? {};
+        setSurfaces((s) => ({ ...s, [id]: surface }));
+        setEdges((e) => [
+          ...e.map((x) => (shift[x.id] != null ? { ...x, order: shift[x.id]! } : x)),
+          created,
+        ]);
+        return { surface, edge: created, activate: true };
+      },
       reorderBranchSiblings: async ({ orderedEdgeIds }) => {
+        // Every list the canvas sends, for the specs to inspect.
+        (window as unknown as { __reorders?: string[][] }).__reorders ??= [];
+        (window as unknown as { __reorders: string[][] }).__reorders.push([...orderedEdgeIds]);
         await sleep(delay);
         const orderById = new Map(orderedEdgeIds.map((id, i) => [id, i]));
         let next: HiermarkBranchEdge[] = [];
@@ -175,6 +197,7 @@ export function CanvasE2EFixture() {
         surfaces={surfaces}
         branchEdges={branchEdges}
         handlers={handlers}
+        onOperationError={(e) => console.error("canvas operation error", e.type, e)}
       />
     </div>
   );

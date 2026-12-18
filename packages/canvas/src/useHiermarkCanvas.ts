@@ -46,7 +46,9 @@ export interface HiermarkCanvasActions {
   /**
    * Resolves `true` when the host handler committed the reorder, `false` when
    * it rejected (the error went to `onOperationError`) — so callers (e.g. the
-   * canvas undo stack) can keep their bookkeeping consistent.
+   * canvas undo stack) can keep their bookkeeping consistent. `orderedEdgeIds`
+   * must be an exact permutation of the anchor's whole sibling group; anything
+   * else resolves `false` without calling the host.
    */
   reorderSiblings(
     fromSurfaceId: HiermarkSurfaceId,
@@ -348,8 +350,19 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     ): Promise<boolean> => {
       const { props } = live.current;
       if (!props.handlers.reorderBranchSiblings) return false;
-      // Strict guard (spec §8.3): only same-anchor siblings may be reordered.
+      // Strict guard (spec §8.3): only same-anchor siblings may be reordered…
       if (!areSameAnchorSiblings(edgesRef.current, orderedEdgeIds)) return false;
+      // …and only as an exact permutation of the anchor's WHOLE sibling group.
+      // A partial or duplicated list (a stale order captured before a sibling
+      // was added) would leave the host with an inconsistent order.
+      const group = siblingEdges(edgesRef.current, fromSurfaceId, fromBlockId);
+      if (
+        group.length !== orderedEdgeIds.length ||
+        new Set(orderedEdgeIds).size !== orderedEdgeIds.length ||
+        !group.every((e) => orderedEdgeIds.includes(e.id))
+      ) {
+        return false;
+      }
       const orderedSurfaceIds = orderedEdgeIds.map(
         (id) => edgesRef.current.find((e) => e.id === id)!.toSurfaceId,
       );
