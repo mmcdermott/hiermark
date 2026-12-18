@@ -1,4 +1,4 @@
-import { Extension } from "@tiptap/core";
+import { Extension, type Editor } from "@tiptap/core";
 import type { Fragment, Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
 
@@ -243,6 +243,28 @@ function stepMayAffectIds(step: unknown, types: Set<string>): boolean {
 }
 
 /**
+ * Stamp an id on every block that lacks one (and repair duplicates), now, as
+ * one transaction outside the undo history. The extension runs this from
+ * `onCreate`, but Tiptap emits `create` a tick after mount — so anything that
+ * hands the editor to a host earlier (the `onReady` handle) calls it first, or
+ * the host's first snapshot would carry throwaway fallback ids. Returns whether
+ * anything was stamped. No-op once every block has an id.
+ */
+export function ensureBlockIds(editor: Editor): boolean {
+  const ext = editor.extensionManager.extensions.find((e) => e.name === "hiermarkBlockId");
+  if (!ext) return false;
+  const options = ext.options as BlockIdOptions;
+  const tr = editor.state.tr;
+  if (!assignBlockIds(editor.state.doc, tr, new Set(options.types), options.generate)) return false;
+  tr.setMeta("addToHistory", false);
+  // Mark the initial stamp so the host's onChange isn't fired for mount
+  // mechanics (it still refreshes snapshots — ids matter to consumers).
+  tr.setMeta("hiermarkInitialBlockIdStamp", true);
+  editor.view.dispatch(tr);
+  return true;
+}
+
+/**
  * Assigns a stable, unique `dataBlockId` to every structural block node and
  * repairs duplicates introduced by paste/import/split.
  *
@@ -267,15 +289,7 @@ export const BlockId = Extension.create<BlockIdOptions>({
   },
 
   onCreate() {
-    const types = new Set(this.options.types);
-    const tr = this.editor.state.tr;
-    if (assignBlockIds(this.editor.state.doc, tr, types, this.options.generate)) {
-      tr.setMeta("addToHistory", false);
-      // Mark the initial stamp so the host's onChange isn't fired for mount
-      // mechanics (it still refreshes snapshots — ids matter to consumers).
-      tr.setMeta("hiermarkInitialBlockIdStamp", true);
-      this.editor.view.dispatch(tr);
-    }
+    ensureBlockIds(this.editor);
   },
 
   addGlobalAttributes() {

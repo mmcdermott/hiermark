@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Editor } from "@tiptap/core";
+import { createDocument, type Editor } from "@tiptap/core";
 import type { Node as PMNode } from "@tiptap/pm/model";
 import { Selection, type EditorState } from "@tiptap/pm/state";
 import { EditorContent, useEditor } from "@tiptap/react";
@@ -46,6 +46,7 @@ import {
   type HiermarkCollabBinding,
 } from "./extensions/createHiermarkEditorExtensions";
 import { uploadHiermarkImages, type ImageUploadContext } from "./extensions/image-upload";
+import { ensureBlockIds } from "./extensions/block-id";
 import { isSafeUri } from "./extensions/sanitize";
 import { stripStableIds } from "./markdown/stable-id";
 import { surfaceSnapshotFromDoc } from "./snapshot/getHiermarkSurfaceSnapshot";
@@ -63,6 +64,7 @@ import type {
   HiermarkCollaborationProvider,
   HiermarkCollaborationStatus,
   HiermarkCollaborationUser,
+  HiermarkEditorContent,
   HiermarkEditorHandle,
   HiermarkEditorMode,
   HiermarkEditorProps,
@@ -101,6 +103,37 @@ function applyBlockAttrs(
   const { dataBlockId: _protected, ...safe } = attrs;
   editor.view.dispatch(editor.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, ...safe }));
   return true;
+}
+
+/**
+ * Replace the whole document with `content`, keeping block ids: unchanged,
+ * reordered and edited-in-place blocks keep theirs (see
+ * {@link planBlockIdRestore}), so branch edges and annotations anchored on them
+ * survive a host rewrite, a revision swap or a source-mode edit. The new
+ * document is built first and its ids restored inside the SAME transaction
+ * that inserts it — hosts see one change carrying the final ids, never an
+ * intermediate document of fresh ones.
+ */
+function replaceContentKeepingIds(
+  editor: Editor,
+  content: HiermarkEditorContent,
+  opts: { emitUpdate: boolean },
+): void {
+  const json =
+    content.kind === "markdown" && editor.markdown
+      ? editor.markdown.parse(content.markdown)
+      : content.kind === "markdown"
+        ? content.markdown
+        : (content.json as object);
+  const next = createDocument(json, editor.schema);
+  const oldIdentities = collectBlockIdentities(editor.state.doc);
+  const tr = editor.state.tr;
+  tr.replaceWith(0, tr.doc.content.size, next.content);
+  for (const { pos, id } of planBlockIdRestore(oldIdentities, tr.doc, { includeUnstamped: true })) {
+    tr.setNodeAttribute(pos, "dataBlockId", id);
+  }
+  tr.setMeta("preventUpdate", !opts.emitUpdate);
+  editor.view.dispatch(tr);
 }
 
 /** A readable, distinct caret color when the host doesn't supply one. */
@@ -558,21 +591,13 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     (opts?: { emitUpdate?: boolean }) => {
       if (!editor) return;
       if (sourceTextRef.current === sourceEnteredRef.current) return;
-      // Capture the pre-edit block identities, re-parse the markdown (which
-      // re-stamps fresh ids), then restore ids onto the matching blocks so
+      // Re-parse the markdown and restore ids onto the matching blocks, so
       // branch edges / annotations keyed on them survive the round-trip.
-      const oldIdentities = collectBlockIdentities(editor.state.doc);
-      editor.commands.setContent(sourceTextRef.current, {
-        emitUpdate: opts?.emitUpdate ?? false,
-        contentType: "markdown",
-      } as Parameters<typeof editor.commands.setContent>[1]);
-      const plan = planBlockIdRestore(oldIdentities, editor.state.doc);
-      if (plan.length) {
-        const tr = editor.state.tr;
-        for (const { pos, id } of plan) tr.setNodeAttribute(pos, "dataBlockId", id);
-        tr.setMeta("addToHistory", false);
-        editor.view.dispatch(tr);
-      }
+      replaceContentKeepingIds(
+        editor,
+        { kind: "markdown", markdown: sourceTextRef.current },
+        { emitUpdate: opts?.emitUpdate ?? false },
+      );
       // The editor now equals the source text: a later setMode("rich") must
       // not re-parse (and re-stamp ids) a second time.
       sourceEnteredRef.current = sourceTextRef.current;
@@ -794,11 +819,34 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       : null;
   }, [props.annotations, props.annotationContext, onSuggestKeyDown, setSuggestHighlight]);
 
+  // Mirror the source textarea onto the editor after its document was replaced
+  // from outside (revision swap, handle.setContent) — otherwise the stale text
+  // would silently overwrite the replacement on the next keystroke / commit.
+  const resyncSource = useCallback(() => {
+    if (!editor || modeRef.current !== "source") return;
+    const md = editor.getMarkdown();
+    sourceEnteredRef.current = md;
+    sourceTextRef.current = md;
+    setSourceText(md);
+  }, [editor]);
+
+  // The handle is built once per editor and reads everything that can change
+  // (surface id, title, callbacks) through this ref — a new `title` must not
+  // republish it.
+  const liveRef = useRef({ surfaceId, snapshotOf, buildSavePayload, commitSourceText });
+  liveRef.current = { surfaceId, snapshotOf, buildSavePayload, commitSourceText };
+
   // Build and publish the imperative handle once the editor exists.
   useEffect(() => {
     if (!editor || !onReadyRef.current) return;
+    const live = () => liveRef.current;
+    const commitSource = () => {
+      if (modeRef.current === "source") live().commitSourceText();
+    };
     const handle: HiermarkEditorHandle = {
-      surfaceId,
+      get surfaceId() {
+        return live().surfaceId;
+      },
       focusBlock(blockId, opts) {
         const pos = findBlockPos(editor.state.doc, blockId);
         if (pos == null) return;
@@ -818,28 +866,24 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       // is committed (id-preserving) into the editor first, so the text the
       // user sees is the text that reads/saves — never a stale document.
       getSnapshot: () => {
-        if (modeRef.current === "source") commitSourceText();
-        return snapshotOf(editor);
+        commitSource();
+        return live().snapshotOf(editor);
       },
       getMarkdown: () => {
-        if (modeRef.current === "source") commitSourceText();
+        commitSource();
         return editor.getMarkdown();
       },
       getJSON: () => {
-        if (modeRef.current === "source") commitSourceText();
+        commitSource();
         return editor.getJSON();
       },
       save: async () => {
-        if (modeRef.current === "source") commitSourceText();
-        return buildSavePayload(editor);
+        commitSource();
+        return live().buildSavePayload(editor);
       },
       setContent(content, opts) {
-        const emitUpdate = opts?.emitUpdate ?? true;
-        if (content.kind === "markdown") {
-          editor.commands.setContent(content.markdown, { contentType: "markdown", emitUpdate });
-        } else {
-          editor.commands.setContent(content.json as object, { emitUpdate });
-        }
+        replaceContentKeepingIds(editor, content, { emitUpdate: opts?.emitUpdate ?? true });
+        resyncSource();
       },
       uploadImages: (files) => uploadHiermarkImages(editor.view, imageUploadRef.current, files),
       getMode: () => modeRef.current,
@@ -860,8 +904,11 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       },
       getUnsafeTiptapEditor: () => editor,
     };
+    // Tiptap emits `create` (where the block-id extension stamps) a tick after
+    // mount; stamp now so the first snapshot a host takes has the real ids.
+    ensureBlockIds(editor);
     onReadyRef.current(handle);
-  }, [editor, surfaceId, snapshotOf, buildSavePayload, commitSourceText]);
+  }, [editor, resyncSource]);
 
   // Collaboration seed-if-empty (spec §5.14): the gate mounts this only after
   // the provider has synced, so `editor.isEmpty` reflects the server's state. We
@@ -919,32 +966,9 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     if (!editor || collab) return;
     if (props.revision === lastRevisionRef.current) return;
     lastRevisionRef.current = props.revision;
-    const oldIdentities = collectBlockIdentities(editor.state.doc);
-    if (value.kind === "markdown") {
-      editor.commands.setContent(value.markdown, {
-        emitUpdate: true,
-        contentType: "markdown",
-      } as Parameters<typeof editor.commands.setContent>[1]);
-    } else {
-      editor.commands.setContent(value.json as object, { emitUpdate: true });
-    }
-    const plan = planBlockIdRestore(oldIdentities, editor.state.doc);
-    if (plan.length) {
-      const tr = editor.state.tr;
-      for (const { pos, id } of plan) tr.setNodeAttribute(pos, "dataBlockId", id);
-      tr.setMeta("addToHistory", false);
-      editor.view.dispatch(tr);
-    }
-    // If the user is looking at the source textarea, resync it to the new
-    // revision — otherwise the stale text would silently overwrite the swap on
-    // the next save/commit.
-    if (modeRef.current === "source") {
-      const md = editor.getMarkdown();
-      sourceEnteredRef.current = md;
-      sourceTextRef.current = md;
-      setSourceText(md);
-    }
-  }, [editor, collab, props.revision, value]);
+    replaceContentKeepingIds(editor, value, { emitUpdate: true });
+    resyncSource();
+  }, [editor, collab, props.revision, value, resyncSource]);
 
   const openType =
     openAnnotation && props.annotations

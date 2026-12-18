@@ -44,11 +44,19 @@ export function collectBlockIdentities(doc: PMNode): BlockIdentity[] {
 export function planBlockIdRestore(
   oldIdentities: BlockIdentity[],
   newDoc: PMNode,
+  opts: {
+    /**
+     * Also plan for blocks that carry no id yet — for a document that has been
+     * built but not stamped, so the ids can be restored in the same transaction
+     * that inserts it. Default false (only already-stamped blocks are planned).
+     */
+    includeUnstamped?: boolean;
+  } = {},
 ): BlockIdRestore[] {
   const newBlocks: { pos: number; type: string; text: string }[] = [];
   newDoc.descendants((node, pos, parent) => {
     if (!isHiermarkBlockNode(node, parent)) return;
-    if (node.attrs.dataBlockId) {
+    if (node.attrs.dataBlockId || opts.includeUnstamped) {
       newBlocks.push({ pos, type: node.type.name, text: node.textContent });
     }
   });
