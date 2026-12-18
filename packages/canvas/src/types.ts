@@ -186,6 +186,17 @@ export interface HiermarkCanvasBehaviorConfig {
    * move focus.
    */
   focusCreatedSurface: "editor" | "none";
+  /** Quiet time after the last edit before `handlers.saveSurface` is called. Default 800. */
+  saveDebounceMs: number;
+  /**
+   * Delay before the first retry of a save that failed (or that the host
+   * deferred by resolving `false`); doubles on each further attempt up to
+   * `saveRetryMaxDelayMs`. `0` disables automatic retries (the surface stays
+   * dirty until the next edit or an explicit `flush`). Default 1000.
+   */
+  saveRetryDelayMs: number;
+  /** Upper bound of the retry backoff. Default 30000. */
+  saveRetryMaxDelayMs: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +267,22 @@ export interface HiermarkCanvasHandlers<SurfaceMeta = unknown, EdgeMeta = unknow
     event: HiermarkReorderBranchSiblingsEvent,
   ): Promise<HiermarkBranchEdge<EdgeMeta>[]>;
   deleteSurface?(event: HiermarkDeleteSurfaceEvent): Promise<void>;
-  saveSurface?(event: HiermarkEditorSavePayload): Promise<void>;
+  /**
+   * Persist a surface's content. The canvas calls it a short while after the
+   * user stops typing (`behavior.saveDebounceMs`), when an edited surface's
+   * editor goes away, and on {@link HiermarkCanvasHandle.flush}. Calls for one
+   * surface never overlap, and the newest content always wins.
+   *
+   * - **Resolve** (with nothing, or `true`) when the content is saved.
+   * - **Reject** when the save failed: the surface stays dirty, the canvas
+   *   reports it through `onOperationError` (once per failure streak) and
+   *   retries with exponential backoff (`behavior.saveRetryDelayMs`).
+   * - **Resolve `false`** when you chose not to save right now (for example
+   *   "the collaboration layer has not synced yet"): the surface stays dirty
+   *   and is asked again with the same backoff, without an error report. Call
+   *   `flush(surfaceId)` on the canvas handle to be asked immediately.
+   */
+  saveSurface?(event: HiermarkEditorSavePayload): Promise<void | boolean>;
   updateSurfaceSnapshot?(event: {
     surfaceId: HiermarkSurfaceId;
     snapshot: HiermarkSurfaceSnapshot;
@@ -386,6 +412,26 @@ export interface HiermarkCanvasSlots<SurfaceMeta = unknown, EdgeMeta = unknown> 
 // Component props + handle (spec §6.3, §6.12)
 // ---------------------------------------------------------------------------
 
+/**
+ * Where a surface's content stands relative to the host's storage:
+ * - `"saved"` — nothing unsaved (also the state of a surface never edited).
+ * - `"dirty"` — edited, not yet saved: waiting out the debounce, or the host
+ *   deferred the save (resolved `false`) and a retry is scheduled.
+ * - `"saving"` — `handlers.saveSurface` is in flight.
+ * - `"failed"` — the last attempt was rejected; still unsaved, retry scheduled.
+ */
+export type HiermarkSurfaceSaveState = "saved" | "dirty" | "saving" | "failed";
+
+/** Payload of {@link HiermarkCanvasProps.onSaveStateChange}. */
+export interface HiermarkSaveStateEvent {
+  surfaceId: HiermarkSurfaceId;
+  state: HiermarkSurfaceSaveState;
+  /** Consecutive unsuccessful attempts so far (0 once saved). */
+  attempt: number;
+  /** The rejection, when `state` is `"failed"`. */
+  error?: unknown;
+}
+
 export interface HiermarkCanvasHandle {
   /** Activate a surface (and scroll it into view). */
   focusSurface(surfaceId: HiermarkSurfaceId): void;
@@ -408,6 +454,28 @@ export interface HiermarkCanvasHandle {
    * layer instead.
    */
   getSurfaceEditor(surfaceId: HiermarkSurfaceId): HiermarkEditorHandle | null;
+  /**
+   * Save unsaved edits **now** — skipping the debounce and any retry backoff —
+   * for one surface, or for every surface when `surfaceId` is omitted. The
+   * promise resolves once those saves have settled: `true` when nothing is
+   * left unsaved, `false` when a save was rejected or deferred (the surface is
+   * still dirty and the canvas keeps retrying). It never rejects.
+   *
+   * `{ force: true }` also saves a surface with no unsaved edits, provided its
+   * editor is mounted.
+   *
+   * Await it before reading state the save feeds (a server projection), and
+   * call it when a precondition you deferred on (resolving `false` from
+   * `saveSurface`) becomes true.
+   */
+  flush(surfaceId?: HiermarkSurfaceId, options?: { force?: boolean }): Promise<boolean>;
+  /**
+   * Whether a surface (or, with no argument, any surface) has edits that have
+   * not reached the host yet — including a save currently in flight.
+   */
+  isDirty(surfaceId?: HiermarkSurfaceId): boolean;
+  /** The current save state of a surface (`"saved"` if it was never edited). */
+  getSaveState(surfaceId: HiermarkSurfaceId): HiermarkSurfaceSaveState;
 }
 
 export type HiermarkCanvasOperationType =
@@ -487,6 +555,13 @@ export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> 
     surfaceId: HiermarkSurfaceId;
     blockId?: HiermarkBlockId | null;
   }) => void;
+  /**
+   * Called whenever a surface's save state changes (see
+   * {@link HiermarkSurfaceSaveState}) — the signal for an honest
+   * saved / saving / unsaved / failed indicator. A repeated failure fires
+   * again with a higher `attempt`.
+   */
+  onSaveStateChange?: (event: HiermarkSaveStateEvent) => void;
   /**
    * Called when a topology/save operation is rejected by a host handler, or
    * refused package-side (e.g. a delete blocked by `deleteSurfacePolicy`).

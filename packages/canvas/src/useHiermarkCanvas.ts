@@ -52,7 +52,8 @@ export interface HiermarkCanvasActions {
     fromBlockId: HiermarkBlockId,
     orderedEdgeIds: string[],
   ): Promise<boolean>;
-  removeSurface(surfaceId: HiermarkSurfaceId): Promise<void>;
+  /** Resolves `true` when the host deleted the surface, `false` when it was blocked or failed. */
+  removeSurface(surfaceId: HiermarkSurfaceId): Promise<boolean>;
 }
 
 export interface UseHiermarkCanvasResult<SurfaceMeta = unknown, EdgeMeta = unknown> {
@@ -303,8 +304,8 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   );
 
   const removeSurface = useCallback(
-    async (surfaceId: HiermarkSurfaceId) => {
-      if (!props.handlers.deleteSurface) return;
+    async (surfaceId: HiermarkSurfaceId): Promise<boolean> => {
+      if (!props.handlers.deleteSurface) return false;
       const edgesBefore = edgesRef.current;
       const parentSurfaceId = edgesBefore.find((e) => e.toSurfaceId === surfaceId)?.fromSurfaceId;
       const incomingEdgeId = edgesBefore.find((e) => e.toSurfaceId === surfaceId)?.id;
@@ -335,9 +336,9 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           blocked: true,
           reason: 'deleteSurfacePolicy is "prevent-if-has-children" and this surface has children',
         });
-        return;
+        return false;
       }
-      await withPending(surfaceId, "delete-surface", async () => {
+      return withPending(surfaceId, "delete-surface", async () => {
         await props.handlers.deleteSurface!({
           surfaceId,
           ...(incomingEdgeId ? { incomingEdgeId } : {}),

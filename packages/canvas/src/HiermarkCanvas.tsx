@@ -36,6 +36,8 @@ import {
 
 import { resolveBehavior, resolveLayout } from "./defaults";
 import { devWarn } from "./devWarn";
+import { SaveController } from "./saveController";
+import { buildIndices, collectDescendants } from "./topology/buildIndices";
 import { useHiermarkCanvas } from "./useHiermarkCanvas";
 import { HiermarkConnectorsOverlay } from "./connectors/HiermarkConnectorsOverlay";
 import type { HiermarkHoverTarget } from "./connectors/connectors";
@@ -164,6 +166,10 @@ interface ItemProps {
   props: HiermarkCanvasProps;
   /** Report this surface's live editor handle to the canvas (null on teardown). */
   registerHandle: (surfaceId: HiermarkSurfaceId, handle: HiermarkEditorHandle | null) => void;
+  /** The canvas's save controller (stable identity). */
+  saves: SaveController;
+  /** Delete a surface through the host (holds its saves while pending). */
+  removeSurface: (surfaceId: HiermarkSurfaceId) => void;
   /** Precomputed branch-child summaries for THIS surface (stable identity). */
   branchChildren: Record<string, HiermarkBranchChildSummary[]>;
   /** Hand keyboard focus into a surface's editor (parks until it mounts). */
@@ -186,6 +192,8 @@ function SurfaceItem({
   canvas,
   props,
   registerHandle,
+  saves,
+  removeSurface,
   branchChildren,
   focusEditor,
   createAndFocus,
@@ -209,111 +217,20 @@ function SurfaceItem({
   };
   const pending = canvas.pendingSurfaceIds.has(surface.id);
 
-  // Debounced persistence through the host's saveSurface handler.
-  const handleRef = useRef<HiermarkEditorHandle | null>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveSurfaceRef = useRef(props.handlers.saveSurface);
-  saveSurfaceRef.current = props.handlers.saveSurface;
-  const onOperationErrorRef = useRef(props.onOperationError);
-  onOperationErrorRef.current = props.onOperationError;
-  // Serialize saves so the host never receives overlapping/out-of-order writes:
-  // only one save is in flight at a time, and any save requested while one is
-  // running coalesces into exactly one follow-up with the latest content (so the
-  // newest snapshot always wins, fixing the unmount/remount + double-timer race).
-  const savingRef = useRef(false);
-  const pendingRef = useRef(false);
-  // A payload captured at editor teardown while a save was in flight — sent as
-  // exactly one final write after the in-flight save settles (even though the
-  // component may be gone by then), so the user's last edits are never dropped.
-  const trailingPayloadRef = useRef<Awaited<ReturnType<HiermarkEditorHandle["save"]>> | null>(null);
-  const runSave = () => {
-    const handle = handleRef.current;
-    const save = saveSurfaceRef.current;
-    if (!handle || !save) return;
-    if (savingRef.current) {
-      pendingRef.current = true; // coalesce: re-save once the in-flight one settles
-      return;
-    }
-    savingRef.current = true;
-    pendingRef.current = false;
-    void handle
-      .save()
-      .then((payload) => save(payload))
-      .catch((error: unknown) =>
-        onOperationErrorRef.current?.({ type: "save-surface", surfaceId: surface.id, error }),
-      )
-      .finally(() => {
-        savingRef.current = false;
-        // A teardown-captured payload is the authoritative final content.
-        const trailing = trailingPayloadRef.current;
-        if (trailing) {
-          trailingPayloadRef.current = null;
-          void Promise.resolve()
-            .then(() => saveSurfaceRef.current?.(trailing))
-            .catch((error: unknown) =>
-              onOperationErrorRef.current?.({ type: "save-surface", surfaceId: surface.id, error }),
-            );
-          return;
-        }
-        // Re-save the latest content if more edits arrived mid-save — the
-        // editor may already be unmounting, but Tiptap serves save() from the
-        // cached state, and skipping here is what used to drop final edits.
-        if (pendingRef.current && handleRef.current) runSave();
-      });
-  };
-  const scheduleSave = () => {
-    if (!saveSurfaceRef.current) return;
-    // Changes before onReady (the editor's initial block-id stamping) are
-    // mount mechanics, not user edits — arming the timer for them made every
-    // freshly-mounted surface "dirty" and fired spurious unmount saves.
-    if (!handleRef.current) return;
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(runSave, 800);
-  };
-  // Flush UNSAVED edits when the editor goes away — both when the surface item
-  // unmounts entirely (navigation/reshape) and when it merely de-expands
-  // (displayMode flips, unmounting only the inner editor while this component
-  // stays). With no unsaved edits this is a no-op, so deactivating an
-  // untouched surface no longer fires a spurious save (e.g. right after the
-  // host deleted it).
-  const flushOnTeardown = () => {
-    const hadTimer = saveTimer.current != null;
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-    if (!hadTimer && !pendingRef.current) return;
-    if (!savingRef.current) {
-      runSave();
-      return;
-    }
-    // A save is in flight and newer edits exist: capture the latest payload
-    // NOW, while the editor still serves content, and queue it as the single
-    // trailing write. (handle.save() builds its payload synchronously.)
-    pendingRef.current = false;
-    void handleRef.current
-      ?.save()
-      .then((payload) => {
-        trailingPayloadRef.current = payload;
-      })
-      .catch(() => {
-        // The editor was torn down too far to capture — nothing to flush.
-      });
-  };
+  // Persistence is owned by the canvas-level SaveController (dirty flag,
+  // debounce, retry, flush). This component only reports the editor's
+  // lifecycle to it: mounted (attach), edited (markEdited), going away (detach).
   const isExpanded = item.displayMode === "expanded";
   useEffect(() => {
     if (!isExpanded) return;
     return () => {
       // The inner editor is about to unmount (de-expand or full unmount):
-      // flush while the handle is live, then drop it so a stale timer can
-      // never save a freshly-remounted editor's seed content over real edits.
-      flushOnTeardown();
-      handleRef.current = null;
+      // hand unsaved edits to the controller while the handle can still serve
+      // them, then drop the handle so nothing reads a destroyed editor.
+      saves.detach(surface.id);
       registerHandle(surface.id, null);
     };
-    // flushOnTeardown reads everything via refs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isExpanded]);
+  }, [isExpanded, saves, registerHandle, surface.id]);
 
   const frameClass = [
     "hiermark-surface",
@@ -396,7 +313,7 @@ function SurfaceItem({
           type="button"
           className="hiermark-surface-delete"
           aria-label="Delete surface"
-          onClick={() => void canvas.actions.removeSurface(surface.id)}
+          onClick={() => removeSurface(surface.id)}
         >
           ×
         </button>
@@ -412,7 +329,7 @@ function SurfaceItem({
       onToggleCollapsed={() => canvas.actions.toggleCollapsed(surface.id)}
       pending={pending}
       {...(sortable ? { dragHandleProps: { ...attributes, ...listeners } } : {})}
-      {...(canDelete ? { onDelete: () => void canvas.actions.removeSurface(surface.id) } : {})}
+      {...(canDelete ? { onDelete: () => removeSurface(surface.id) } : {})}
       {...(canAddSiblingFromHeader
         ? {
             onAddSibling: () =>
@@ -458,13 +375,13 @@ function SurfaceItem({
           ? { annotationContext: props.annotationContext }
           : {})}
         onReady={(handle) => {
-          handleRef.current = handle;
+          saves.attach(surface.id, handle);
           registerHandle(surface.id, handle);
           // Seed the snapshot cache immediately so this surface's child
           // column orders by document preorder before any edit.
           canvas.actions.updateSnapshot(surface.id, handle.getSnapshot());
         }}
-        onChange={scheduleSave}
+        onChange={() => saves.markEdited(surface.id)}
         onBranchRequest={(event) =>
           createAndFocus(event.surfaceId, canvas.actions.branchFromBlock(event))
         }
@@ -652,6 +569,50 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   );
   const layout = useMemo(() => resolveLayout(props.layout), [props.layout]);
   const behavior = useMemo(() => resolveBehavior(props.behavior), [props.behavior]);
+
+  // Latest props/behavior for callbacks that must not change identity.
+  const liveProps = useRef({ props, behavior });
+  liveProps.current = { props, behavior };
+
+  // One save controller per canvas (see saveController.ts). Everything it
+  // needs from the host is read at call time through `liveProps`.
+  const savesRef = useRef<SaveController | null>(null);
+  if (!savesRef.current) {
+    savesRef.current = new SaveController({
+      getSave: () => liveProps.current.props.handlers.saveSurface,
+      getConfig: () => ({
+        debounceMs: liveProps.current.behavior.saveDebounceMs,
+        retryDelayMs: liveProps.current.behavior.saveRetryDelayMs,
+        retryMaxDelayMs: liveProps.current.behavior.saveRetryMaxDelayMs,
+      }),
+      surfaceExists: (id) => !!liveProps.current.props.surfaces[id],
+      onStateChange: (event) => liveProps.current.props.onSaveStateChange?.(event),
+      onError: (surfaceId, error) =>
+        liveProps.current.props.onOperationError?.({ type: "save-surface", surfaceId, error }),
+    });
+  }
+  const saves = savesRef.current;
+  useEffect(() => {
+    saves.resume();
+    return () => saves.dispose();
+  }, [saves]);
+
+  // Deleting a surface holds its (and its subtree's) saves while the host
+  // works: a write racing the delete is wasted at best. They are dropped when
+  // the delete succeeds and resumed if it fails.
+  const removeSurfaceAction = canvas.actions.removeSurface;
+  const removeSurface = useCallback(
+    (surfaceId: HiermarkSurfaceId) => {
+      const { childEdgesBySurface } = buildIndices(liveProps.current.props.branchEdges);
+      const ids = [surfaceId, ...collectDescendants(surfaceId, childEdgesBySurface)];
+      saves.suspend(ids);
+      void removeSurfaceAction(surfaceId).then((deleted) => {
+        if (deleted) saves.discard(ids);
+        else saves.unsuspend(ids);
+      });
+    },
+    [saves, removeSurfaceAction],
+  );
 
   // Hover target for connector "hover" mode, tracked via delegation on the root
   // so it costs nothing in the other modes.
@@ -1069,8 +1030,11 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       // Surface the per-surface editor handle the canvas already tracks (used
       // internally for focusBlock). Null when that surface isn't mounted.
       getSurfaceEditor: (id) => editorHandlesRef.current.get(id) ?? null,
+      flush: (id, options) => saves.flush(id, options),
+      isDirty: (id) => saves.isDirty(id),
+      getSaveState: (id) => saves.getState(id),
     });
-  }, [onReady, focusEditor]);
+  }, [onReady, focusEditor, saves]);
 
   const reorderEnabled = behavior.enableSurfaceReorder && !!props.handlers.reorderBranchSiblings;
   const canAddSibling =
@@ -1369,6 +1333,8 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
                             canvas={canvas}
                             props={props as HiermarkCanvasProps}
                             registerHandle={registerHandle}
+                            saves={saves}
+                            removeSurface={removeSurface}
                             branchChildren={childrenBySurface.get(item.surface.id) ?? NO_CHILDREN}
                             focusEditor={focusEditor}
                             createAndFocus={createAndFocus}
