@@ -208,6 +208,15 @@ export interface HiermarkCanvasBehaviorConfig {
   saveRetryDelayMs: number;
   /** Upper bound of the retry backoff. Default 30000. */
   saveRetryMaxDelayMs: number;
+  /**
+   * How long the canvas waits for a topology handler (create branch / sibling,
+   * reorder, delete) before giving up: it clears the pending state, reports
+   * `{ timedOut: true }` through `onOperationError`, and ignores whatever the
+   * handler does afterwards (a surface it creates late still shows up through
+   * your props, it is just not activated). `0` waits indefinitely. Default
+   * 60000.
+   */
+  operationTimeoutMs: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +328,12 @@ export interface HiermarkSurfaceHeaderProps<SurfaceMeta = unknown, EdgeMeta = un
   collapsed: boolean;
   /** Collapse / expand this surface — the default header's ▾/▸ toggle. */
   onToggleCollapsed: () => void;
-  /** A save is in flight for this surface (the default header's spinner). */
+  /**
+   * A topology operation (create / reorder / delete) started from this surface
+   * is in flight — the default header shows a spinner. The surface itself
+   * stays fully interactive: show progress on your affordance, do not lock
+   * the surface.
+   */
   pending: boolean;
   /**
    * Spread onto the element that should act as the drag handle for sibling
@@ -510,6 +524,11 @@ export interface HiermarkCanvasOperationError {
   blocked?: boolean;
   /** Human-readable reason when `blocked`. */
   reason?: string;
+  /**
+   * Set when the host handler did not settle within
+   * `behavior.operationTimeoutMs`; `error` then describes the timeout.
+   */
+  timedOut?: boolean;
 }
 
 /**

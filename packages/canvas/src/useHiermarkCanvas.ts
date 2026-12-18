@@ -159,15 +159,52 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     });
   }, []);
 
+  // Operations in flight by affordance, so a second click on the same
+  // affordance while the first is pending is ignored instead of duplicated.
+  const inFlightKeys = useRef(new Set<string>());
   const withPending = useCallback(
     async (
       surfaceId: HiermarkSurfaceId,
       type: HiermarkCanvasOperationType,
-      run: () => Promise<void>,
+      /** `op.timedOut` flips once the canvas has given up on this run. */
+      run: (op: { timedOut: boolean }) => Promise<void>,
+      /** Identity of the affordance; a pending run with the same key wins. */
+      key?: string,
     ): Promise<boolean> => {
+      if (key) {
+        if (inFlightKeys.current.has(key)) return false;
+        inFlightKeys.current.add(key);
+      }
       setPendingCounts((prev) => ({ ...prev, [surfaceId]: (prev[surfaceId] ?? 0) + 1 }));
+      const op = { timedOut: false };
+      const timeoutMs = live.current.behavior.operationTimeoutMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await run();
+        const work = run(op);
+        if (timeoutMs > 0) {
+          const outcome = await Promise.race([
+            work.then(() => "done" as const),
+            new Promise<"timeout">((resolve) => {
+              timer = setTimeout(() => resolve("timeout"), timeoutMs);
+            }),
+          ]);
+          if (outcome === "timeout") {
+            // A handler that never settles must not leave the surface pending
+            // forever. Give up: clear pending, tell the host, and ignore
+            // whatever the handler eventually does.
+            op.timedOut = true;
+            work.catch(() => {});
+            onOperationError({
+              type,
+              surfaceId,
+              timedOut: true,
+              error: new Error(`Hiermark canvas: "${type}" timed out after ${timeoutMs} ms`),
+            });
+            return false;
+          }
+        } else {
+          await work;
+        }
         return true;
       } catch (error) {
         // Surface the rejection rather than letting it become an unhandled
@@ -175,6 +212,8 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         onOperationError({ type, surfaceId, error });
         return false;
       } finally {
+        if (timer) clearTimeout(timer);
+        if (key) inFlightKeys.current.delete(key);
         setPendingCounts((prev) => {
           const remaining = (prev[surfaceId] ?? 0) - 1;
           const next = { ...prev };
@@ -222,19 +261,25 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           : appendOrder);
       const { shiftedSiblingOrders } = computeSiblingInsert(group, insertOrder);
       let created: HiermarkSurfaceId | null = null;
-      await withPending(fromSurfaceId, "create-sibling", async () => {
-        const result = await props.handlers.createSiblingSurface!({
-          fromSurfaceId,
-          fromBlockId,
-          ...(afterEdgeId ? { insertAfterEdgeId: afterEdgeId } : {}),
-          order: insertOrder,
-          ...(Object.keys(shiftedSiblingOrders).length ? { shiftedSiblingOrders } : {}),
-        });
-        if (result?.activate !== false && result?.surface) {
-          activate(result.surface.id, null);
-          created = result.surface.id;
-        }
-      });
+      await withPending(
+        fromSurfaceId,
+        "create-sibling",
+        async (op) => {
+          const result = await props.handlers.createSiblingSurface!({
+            fromSurfaceId,
+            fromBlockId,
+            ...(afterEdgeId ? { insertAfterEdgeId: afterEdgeId } : {}),
+            order: insertOrder,
+            ...(Object.keys(shiftedSiblingOrders).length ? { shiftedSiblingOrders } : {}),
+          });
+          if (op.timedOut) return;
+          if (result?.activate !== false && result?.surface) {
+            activate(result.surface.id, null);
+            created = result.surface.id;
+          }
+        },
+        `create-sibling:${fromSurfaceId}:${fromBlockId}:${insertOrder}`,
+      );
       return created;
     },
     [onOperationError, withPending, activate],
@@ -270,20 +315,26 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         return null;
       }
       let created: HiermarkSurfaceId | null = null;
-      await withPending(event.surfaceId, "create-branch", async () => {
-        const result = await createSurfaceFromBlock({
-          sourceSurfaceId: event.surfaceId,
-          sourceBlockId: event.blockId,
-          sourceBlockSnapshot: event.blockSnapshot,
-          sourceSurfaceSnapshot: event.surfaceSnapshot,
-          suggestedTitle: event.textPreview,
-          saveSourceSurface: event.save,
-        });
-        if (result?.activate !== false && result?.surface) {
-          activate(result.surface.id, null);
-          created = result.surface.id;
-        }
-      });
+      await withPending(
+        event.surfaceId,
+        "create-branch",
+        async (op) => {
+          const result = await createSurfaceFromBlock({
+            sourceSurfaceId: event.surfaceId,
+            sourceBlockId: event.blockId,
+            sourceBlockSnapshot: event.blockSnapshot,
+            sourceSurfaceSnapshot: event.surfaceSnapshot,
+            suggestedTitle: event.textPreview,
+            saveSourceSurface: event.save,
+          });
+          if (op.timedOut) return;
+          if (result?.activate !== false && result?.surface) {
+            activate(result.surface.id, null);
+            created = result.surface.id;
+          }
+        },
+        `create-branch:${event.surfaceId}:${event.blockId}`,
+      );
       return created;
     },
     [onOperationError, withPending, activate, addSibling],
@@ -350,27 +401,33 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         });
         return false;
       }
-      return withPending(surfaceId, "delete-surface", async () => {
-        await props.handlers.deleteSurface!({
-          surfaceId,
-          ...(incomingEdgeId ? { incomingEdgeId } : {}),
-          descendantSurfaceIds,
-          policy: behavior.deleteSurfacePolicy,
-        });
-        // If the (live) active surface was deleted or orphaned by this delete,
-        // re-activate the deleted surface's parent so it doesn't vanish.
-        if (removedSet.has(activeRef.current)) {
-          activate(parentSurfaceId ?? props.rootSurfaceId, null);
-        }
-        // Evict the snapshot cache for everything the host removed (prevents a
-        // stale snapshot corrupting ordering if a surface id is later reused).
-        setSnapshots((prev) => {
-          const next = { ...prev };
-          delete next[surfaceId];
-          for (const d of descendantSurfaceIds) delete next[d];
-          return next;
-        });
-      });
+      return withPending(
+        surfaceId,
+        "delete-surface",
+        async (op) => {
+          await props.handlers.deleteSurface!({
+            surfaceId,
+            ...(incomingEdgeId ? { incomingEdgeId } : {}),
+            descendantSurfaceIds,
+            policy: behavior.deleteSurfacePolicy,
+          });
+          if (op.timedOut) return;
+          // If the (live) active surface was deleted or orphaned by this delete,
+          // re-activate the deleted surface's parent so it doesn't vanish.
+          if (removedSet.has(activeRef.current)) {
+            activate(parentSurfaceId ?? props.rootSurfaceId, null);
+          }
+          // Evict the snapshot cache for everything the host removed (prevents a
+          // stale snapshot corrupting ordering if a surface id is later reused).
+          setSnapshots((prev) => {
+            const next = { ...prev };
+            delete next[surfaceId];
+            for (const d of descendantSurfaceIds) delete next[d];
+            return next;
+          });
+        },
+        `delete-surface:${surfaceId}`,
+      );
     },
     [withPending, activate, onOperationError],
   );

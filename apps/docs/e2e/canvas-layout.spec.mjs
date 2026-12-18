@@ -106,3 +106,28 @@ test("branching from a block focuses the new surface: typing lands in the child 
   await expect(child.locator(".tiptap")).toContainText("typed without clicking");
   await expect(page.locator(surface("s_root"))).not.toContainText("typed without clicking");
 });
+
+test("a slow branch creation does not lock the surface being typed in (#115)", async ({ page }) => {
+  await open(page, "&delay=1500");
+  const para = page.locator('[data-block-id="blk_p2"]');
+  await para.click();
+  await para.hover();
+  await page.locator('.hiermark-branch-button[data-hiermark-branch-for="blk_p2"]').click();
+
+  // The create handler is still running: the source surface shows it is busy…
+  const root = page.locator(surface("s_root"));
+  await expect(root).toHaveAttribute("aria-busy", "true");
+  // …but is neither dimmed nor click-through.
+  const style = await root.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { pointerEvents: cs.pointerEvents, opacity: cs.opacity };
+  });
+  expect(style).toEqual({ pointerEvents: "auto", opacity: "1" });
+  // The user keeps typing where they were while the branch is created.
+  await page.keyboard.type("still typing ");
+  await expect(para).toContainText("still typing");
+  await expect(root).toHaveAttribute("aria-busy", "true");
+
+  await page.locator(surface("s_new0")).waitFor();
+  await expect(root).not.toHaveAttribute("aria-busy", "true");
+});

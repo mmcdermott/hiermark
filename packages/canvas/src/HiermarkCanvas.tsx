@@ -343,8 +343,8 @@ const SurfaceItem = memo(function SurfaceItem({
         <span
           className="hiermark-surface-spinner"
           role="status"
-          aria-label="Saving…"
-          title="Saving…"
+          aria-label="Working…"
+          title="Working…"
         />
       )}
       {item.pathState !== "active" && (

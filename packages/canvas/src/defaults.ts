@@ -31,6 +31,7 @@ export const defaultBehavior: HiermarkCanvasBehaviorConfig = {
   saveDebounceMs: 800,
   saveRetryDelayMs: 1000,
   saveRetryMaxDelayMs: 30_000,
+  operationTimeoutMs: 60_000,
 };
 
 export function resolveLayout(
