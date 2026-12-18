@@ -26,6 +26,7 @@ Fixes from the December 2026 review, with the API a host needs to adopt them.
 - Props: `onSaveStateChange({ surfaceId, state, attempt, error? })`, `onActiveSurfaceChange({ surfaceId, previousSurfaceId })`, `editorProps(surface)` (per-surface editor props over `editorDefaults`), `blockOrderBySurfaceId`.
 - `onActiveChange` payload gains `reason: "surface" | "block"`.
 - `behavior`: `focusCreatedSurface` (`"editor"` | `"none"`), `saveDebounceMs` (800), `saveRetryDelayMs` (1000, `0` disables retries), `saveRetryMaxDelayMs` (30000), `operationTimeoutMs` (60000, `0` disables).
+- `behavior.saveRemoteChanges` (default `false`): a change the editor reports with `origin: "remote"` no longer arms the autosave on every connected client (editor #129).
 - `onOperationError` events gain `timedOut?: boolean`.
 - Headless `useHiermarkCanvas` actions keep a stable identity; `branchFromBlock` / `addSibling` resolve with the created-and-activated surface id (or `null`) and `removeSurface` with a boolean.
 

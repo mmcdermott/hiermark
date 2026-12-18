@@ -215,6 +215,15 @@ export interface HiermarkCanvasBehaviorConfig {
   /** Upper bound of the retry backoff. Default 30000. */
   saveRetryMaxDelayMs: number;
   /**
+   * Whether a change that arrived from a collaborator (an editor change event
+   * with `origin: "remote"`, `@hiermark/editor` >= 0.6) marks the surface dirty
+   * and schedules a save. Off by default: the client that typed the change
+   * saves it, so every other connected client would only repeat that save on
+   * each peer keystroke. Editors that do not report an origin are always
+   * treated as local. Default false.
+   */
+  saveRemoteChanges: boolean;
+  /**
    * How long the canvas waits for a topology handler (create branch / sibling,
    * reorder, delete) before giving up: it clears the pending state, reports
    * `{ timedOut: true }` through `onOperationError`, and ignores whatever the

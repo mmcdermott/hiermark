@@ -8,7 +8,12 @@ export interface SaveControllerDeps {
   /** The host's current `handlers.saveSurface` (read at call time). */
   getSave(): SaveHandler | undefined;
   /** Current timing config (read at call time). */
-  getConfig(): { debounceMs: number; retryDelayMs: number; retryMaxDelayMs: number };
+  getConfig(): {
+    debounceMs: number;
+    retryDelayMs: number;
+    retryMaxDelayMs: number;
+    saveRemoteChanges?: boolean;
+  };
   /** Whether the host still lists this surface — retries stop for removed ones. */
   surfaceExists(surfaceId: HiermarkSurfaceId): boolean;
   onStateChange(event: HiermarkSaveStateEvent): void;
@@ -155,8 +160,14 @@ export class SaveController {
     this.run(surfaceId);
   }
 
-  /** The user edited a surface: mark it dirty and (re)arm the debounce. */
-  markEdited(surfaceId: HiermarkSurfaceId) {
+  /**
+   * The user edited a surface: mark it dirty and (re)arm the debounce.
+   * The editor reported a change. `event` is its change event when there is
+   * one: a collaborator's edit (`origin: "remote"`) is saved by the client
+   * that typed it, so it is ignored here unless `saveRemoteChanges` is on.
+   */
+  markEdited(surfaceId: HiermarkSurfaceId, event?: unknown) {
+    if (isRemoteChange(event) && !this.deps.getConfig().saveRemoteChanges) return;
     if (!this.deps.getSave()) return;
     const e = this.entry(surfaceId);
     // Changes before the editor is ready (its initial block-id stamping) are
@@ -330,4 +341,17 @@ export class SaveController {
         (error: unknown) => finish("failed", error),
       );
   }
+}
+
+/**
+ * True when an editor change event says it came from a collaborator rather
+ * than this client. `@hiermark/editor` reports `origin` from 0.6; an event
+ * without one (an older editor) counts as local.
+ */
+export function isRemoteChange(event: unknown): boolean {
+  return (
+    typeof event === "object" &&
+    event !== null &&
+    (event as { origin?: unknown }).origin === "remote"
+  );
 }

@@ -428,7 +428,7 @@ const SurfaceItem = memo(function SurfaceItem({
           // column orders by document preorder before any edit.
           actions.updateSnapshot(surface.id, handle.getSnapshot());
         }}
-        onChange={() => saves.markEdited(surface.id)}
+        onChange={(event) => saves.markEdited(surface.id, event)}
         onBranchRequest={(event) => createAndFocus(event.surfaceId, actions.branchFromBlock(event))}
         onSnapshotChange={(next) => actions.updateSnapshot(surface.id, next)}
         onActiveBlockChange={(blockId) => actions.activate(surface.id, blockId)}
@@ -656,6 +656,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         debounceMs: liveProps.current.behavior.saveDebounceMs,
         retryDelayMs: liveProps.current.behavior.saveRetryDelayMs,
         retryMaxDelayMs: liveProps.current.behavior.saveRetryMaxDelayMs,
+        saveRemoteChanges: liveProps.current.behavior.saveRemoteChanges,
       }),
       surfaceExists: (id) => !!liveProps.current.props.surfaces[id],
       onStateChange: (event) => liveProps.current.props.onSaveStateChange?.(event),
