@@ -117,6 +117,21 @@ describe("HiermarkCanvas", () => {
     expect(ids).toEqual(["s_one", "s_two"]);
   });
 
+  it('mounts an editor for the active surface with activeColumnMode "normal" (#120)', async () => {
+    const { container } = render(
+      <HiermarkCanvas
+        rootSurfaceId="s_root"
+        surfaces={{ s_root: surface("s_root", "# Root\n\nBody text.", "Root") }}
+        branchEdges={[]}
+        layout={{ activeColumnMode: "normal" }}
+        handlers={makeHandlers()}
+      />,
+    );
+    await waitFor(() => expect(container.querySelector(".tiptap")).not.toBeNull());
+    // The mode only affects the column's width: no widening class.
+    expect(container.querySelector(".hiermark-column-active")).toBeNull();
+  });
+
   it("calls createSurfaceFromBlock when a branch button is clicked", async () => {
     const handlers = makeHandlers();
     const { container } = render(

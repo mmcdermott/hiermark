@@ -132,6 +132,12 @@ export interface HiermarkCanvasLayoutConfig {
   columnGap: number;
   surfaceGap: number;
   padding: number;
+  /**
+   * Width of the column holding the active surface: `"expanded"` (default)
+   * widens it to `expandedColumnWidth` and lets it grow into free space;
+   * `"normal"` keeps it at `columnWidth`. Either way the active surface mounts
+   * a full editor — the mode never makes it a preview card.
+   */
   activeColumnMode: "expanded" | "normal";
   /**
    * How surfaces that aren't the active one are shown. `"expanded"` keeps every

@@ -314,6 +314,15 @@ describe("pickDisplayMode (collapse preserves active path)", () => {
   it("compacts collapsed unrelated surfaces to a rail/hidden", () => {
     expect(["rail", "hidden"]).toContain(pickDisplayMode("unrelated", true, layout));
   });
+  it('always gives the ACTIVE surface an editor, even with activeColumnMode "normal" (#120)', () => {
+    // "normal" only stops the active column from widening. It used to turn the
+    // active surface into a preview card, leaving the canvas silently read-only.
+    const normal = resolveLayout({ activeColumnMode: "normal" });
+    expect(pickDisplayMode("active", false, normal)).toBe("expanded");
+    expect(pickDisplayMode("sibling", false, normal)).toBe("card");
+    // Collapsing still wins.
+    expect(pickDisplayMode("active", true, normal)).toBe("rail");
+  });
   it('keeps every surface expanded when inactiveColumnMode is "expanded"', () => {
     const all = resolveLayout({ inactiveColumnMode: "expanded" });
     expect(pickDisplayMode("ancestor", false, all)).toBe("expanded");
