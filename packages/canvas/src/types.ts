@@ -96,11 +96,22 @@ export interface HiermarkActivePath {
   anchorBlockIds: HiermarkBlockId[];
 }
 
+/**
+ * Document-order block ids per surface, supplied by the host (see
+ * {@link HiermarkCanvasProps.blockOrderBySurfaceId}).
+ */
+export type HiermarkBlockOrderBySurfaceId = Record<
+  HiermarkSurfaceId,
+  readonly HiermarkBlockId[] | undefined
+>;
+
 export interface HiermarkProjectionInput<SurfaceMeta = unknown, EdgeMeta = unknown> {
   rootSurfaceId: HiermarkSurfaceId;
   surfaces: Record<HiermarkSurfaceId, HiermarkSurface<SurfaceMeta>>;
   branchEdges: HiermarkBranchEdge<EdgeMeta>[];
   snapshotsBySurfaceId: Record<HiermarkSurfaceId, HiermarkSurfaceSnapshot | undefined>;
+  /** See {@link HiermarkCanvasProps.blockOrderBySurfaceId}. */
+  blockOrderBySurfaceId?: HiermarkBlockOrderBySurfaceId | undefined;
   activeSurfaceId: HiermarkSurfaceId;
   activeBlockId?: HiermarkBlockId | null;
   collapsedSurfaceIds?: Set<HiermarkSurfaceId>;
@@ -535,6 +546,21 @@ export interface HiermarkCanvasProps<SurfaceMeta = unknown, EdgeMeta = unknown> 
   rootSurfaceId: HiermarkSurfaceId;
   surfaces: Record<HiermarkSurfaceId, HiermarkSurface<SurfaceMeta>>;
   branchEdges: HiermarkBranchEdge<EdgeMeta>[];
+
+  /**
+   * The ids of each surface's blocks in document order, for surfaces whose
+   * editor has not mounted yet. A child column is ordered by where its anchor
+   * blocks sit in the parent document; the canvas learns that from a mounted
+   * editor's snapshot, which only exists for surfaces opened this session.
+   * Supply the order you already know (e.g. from your block table) and child
+   * columns are in document order from the first paint, instead of
+   * reshuffling when the parent is first opened. Ids of blocks that anchor no
+   * branch may be omitted. A live editor snapshot takes precedence; with
+   * neither, anchors fall back to `edge.order` and then `branchEdges` order.
+   *
+   * Keep the object referentially stable between renders (memoize it).
+   */
+  blockOrderBySurfaceId?: HiermarkBlockOrderBySurfaceId;
 
   activeSurfaceId?: HiermarkSurfaceId;
   activeBlockId?: HiermarkBlockId | null;

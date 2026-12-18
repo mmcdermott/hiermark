@@ -85,6 +85,38 @@ describe("HiermarkCanvas", () => {
     expect(ids).toEqual(["s_a", "s_b"]);
   });
 
+  it("orders an unvisited parent's children by blockOrderBySurfaceId (#112)", async () => {
+    // The active surface is a grandchild, so s_mid's editor never mounts and
+    // the canvas has no snapshot for it. Document order is zzz, then aaa.
+    const surfaces = {
+      s_root: surface("s_root", "# Root", "Root"),
+      s_mid: surface("s_mid", "# Mid", "Mid"),
+      s_one: surface("s_one", "# One", "One"),
+      s_two: surface("s_two", "# Two", "Two"),
+    };
+    const edges: HiermarkBranchEdge[] = [
+      { id: "e_m", fromSurfaceId: "s_root", fromBlockId: "blk_r", toSurfaceId: "s_mid", order: 0 },
+      { id: "e_2", fromSurfaceId: "s_mid", fromBlockId: "blk_aaa", toSurfaceId: "s_two", order: 0 },
+      { id: "e_1", fromSurfaceId: "s_mid", fromBlockId: "blk_zzz", toSurfaceId: "s_one", order: 0 },
+    ];
+    const { container } = render(
+      <HiermarkCanvas
+        rootSurfaceId="s_root"
+        surfaces={surfaces}
+        branchEdges={edges}
+        blockOrderBySurfaceId={{ s_mid: ["blk_zzz", "blk_aaa"] }}
+        activeSurfaceId="s_root"
+        layout={{ inactiveColumnMode: "card" }}
+        handlers={makeHandlers()}
+      />,
+    );
+    await waitFor(() => expect(container.querySelectorAll(".hiermark-column")).toHaveLength(3));
+    const ids = [
+      ...container.querySelectorAll(".hiermark-column")[2]!.querySelectorAll(".hiermark-surface"),
+    ].map((el) => el.getAttribute("data-surface-id"));
+    expect(ids).toEqual(["s_one", "s_two"]);
+  });
+
   it("calls createSurfaceFromBlock when a branch button is clicked", async () => {
     const handlers = makeHandlers();
     const { container } = render(

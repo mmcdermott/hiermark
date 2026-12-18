@@ -417,8 +417,9 @@ export function useHiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       projectColumnsFromContext<SurfaceMeta, EdgeMeta>(projectionContext, {
         ...topologyInput,
         snapshotsBySurfaceId: snapshots,
+        blockOrderBySurfaceId: props.blockOrderBySurfaceId,
       }),
-    [projectionContext, topologyInput, snapshots],
+    [projectionContext, topologyInput, snapshots, props.blockOrderBySurfaceId],
   );
 
   const actions = useMemo<HiermarkCanvasActions>(
