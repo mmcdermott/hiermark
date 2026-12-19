@@ -21,14 +21,26 @@ export type HocuspocusProviderFactory = (
   init: HocuspocusProviderInit,
 ) => HiermarkCollaborationProvider;
 
-const defaultFactory: HocuspocusProviderFactory = ({ token, ...init }) =>
-  new HocuspocusProvider({
+const defaultFactory: HocuspocusProviderFactory = ({ token, ...init }) => {
+  const provider = new HocuspocusProvider({
     ...init,
     // One async shape for both resolver flavours (and a plain string as is).
     ...(token === undefined
       ? {}
       : { token: typeof token === "function" ? async () => token() : token }),
+  });
+  return Object.assign(provider, {
+    // The server closed this document but the socket is still open: nothing
+    // will re-open it (the provider only authenticates on a socket open). Do
+    // what a socket open does — present a (fresh) token, then sync. NOT
+    // detach()/attach(): detach sends a close message the server would replay
+    // onto the connection the re-authentication creates.
+    reattach: async () => {
+      await provider.sendToken();
+      provider.startSync();
+    },
   }) as unknown as HiermarkCollaborationProvider;
+};
 
 /**
  * Build a Hocuspocus-backed collaboration runtime from a {@link HiermarkCollaborationConfig}.
@@ -42,6 +54,9 @@ const defaultFactory: HocuspocusProviderFactory = ({ token, ...init }) =>
  * editor's bounded retry / error UI can react. A provider that merely exists is
  * not a connection: constructing one never fails. After the first open the
  * provider reconnects on its own and reports drops through its `status` event.
+ * A document the server closes while the socket stays open (Hocuspocus
+ * `closeConnections(documentName)`) is reported through the provider's `close`
+ * event and re-opened with the provider's `reattach()`.
  *
  * `token` may be a string or a (sync / async) resolver; a resolver is called on
  * every (re)connect, so short-lived JWTs stay fresh.

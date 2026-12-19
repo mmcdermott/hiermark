@@ -357,6 +357,12 @@ export interface HiermarkCollaborationUser {
  * | `status`               | `{ status: "connecting" \| "connected" \| "disconnected" }` | the matching status |
  * | `authenticationFailed` | `{ reason: string }`                                   | status `"unauthorized"` + `onError` |
  * | `unsyncedChanges`      | `{ number: number }`                                   | `onUnsyncedChangesChange` |
+ * | `close`                | anything                                               | status `"closed"`, **only while the transport is up** |
+ *
+ * `close` means the server closed **this document** on a transport that is
+ * still open (Hocuspocus `closeConnections(documentName)`). A `close` that
+ * follows `status: "disconnected"` is the transport dropping and is ignored —
+ * the `status` event already reported it.
  */
 export interface HiermarkCollaborationProvider {
   synced: boolean;
@@ -366,6 +372,13 @@ export interface HiermarkCollaborationProvider {
   awareness?: unknown;
   on(event: string, handler: (...args: any[]) => void): void;
   off(event: string, handler: (...args: any[]) => void): void;
+  /**
+   * Re-open this document on a transport that is still up, after the server
+   * closed it: authenticate again and sync. The built-in Hocuspocus transport
+   * provides it. Without it the editor re-opens a server-closed document by
+   * destroying this provider and calling `runtime.connect()` again.
+   */
+  reattach?(): void | Promise<void>;
   destroy(): void;
 }
 
@@ -398,6 +411,15 @@ export interface HiermarkCollaborationRuntime {
  * - `"unauthorized"` — the server rejected the token. Before the first sync the
  *   error state (with Retry) is shown; after it the editor stays mounted and
  *   the transport keeps retrying with a freshly resolved token.
+ * - `"closed"` — the server closed **this document** while the transport stayed
+ *   up (Hocuspocus `closeConnections(documentName)`, e.g. the document was
+ *   reset or deleted). Reported as soon as the server says so. The editor stays
+ *   mounted with its content, but nothing typed reaches the server while
+ *   closed. Unless `reattachOnServerClose` is `false`, the editor re-opens the
+ *   document about half a second later: `"connecting"`, then `"synced"` — or
+ *   `"unauthorized"` if the server now rejects it. `"closed"` is where the
+ *   session stays when `reattachOnServerClose` is `false`, or after
+ *   `maxRetries` consecutive closes with no sync in between.
  * - `"error"` — connecting failed after all retries; the error state is shown.
  */
 export type HiermarkCollaborationStatus =
@@ -405,6 +427,7 @@ export type HiermarkCollaborationStatus =
   | "connected"
   | "synced"
   | "disconnected"
+  | "closed"
   | "timedout"
   | "unauthorized"
   | "error";
@@ -445,12 +468,25 @@ export interface HiermarkCollaborationCommonConfig {
   seed?: boolean;
   /** Reuse an existing Y.Doc instead of creating one (e.g. for tests). */
   ydoc?: unknown;
-  /** Bounded reconnect attempts on a failed `connect()` (default 3, backoff 1/2/4s). */
+  /**
+   * Bounded reconnect attempts on a failed `connect()` (default 3, backoff
+   * 1/2/4s). Also bounds how many times in a row a server-closed document is
+   * re-opened without syncing (see `reattachOnServerClose`).
+   */
   maxRetries?: number;
+  /**
+   * What to do when the server closes this document while the transport stays
+   * up (status `"closed"`). Default `true`: re-open it — authenticate again
+   * with a freshly resolved token and sync — so a server-side reset heals on
+   * its own and a document the server no longer serves ends on
+   * `"unauthorized"`. `false`: stay on `"closed"`; the host decides (remove
+   * the surface, or remount the editor to reconnect).
+   */
+  reattachOnServerClose?: boolean;
   /**
    * Observe the session for its whole life: connecting → connected → synced,
    * then disconnected / connecting / synced again on every drop, plus
-   * `"timedout"`, `"unauthorized"` and `"error"`. See
+   * `"closed"`, `"timedout"`, `"unauthorized"` and `"error"`. See
    * {@link HiermarkCollaborationStatus}. Consecutive duplicates are not repeated.
    */
   onStatusChange?: (status: HiermarkCollaborationStatus) => void;
