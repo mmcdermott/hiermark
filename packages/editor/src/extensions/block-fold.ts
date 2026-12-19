@@ -4,7 +4,7 @@ import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 
 import type { HiermarkBlockId } from "../types";
-import { inlineEditTouches } from "./inline-edit";
+import { diffDocs } from "./doc-diff";
 
 export interface FoldNodeMeta {
   /** Heading level 1–6, or null for a body block. */
@@ -112,44 +112,121 @@ function foldToggle(
   return btn;
 }
 
+const levelOf = (node: PMNode): number | null =>
+  node.type.name === "heading" ? ((node.attrs?.level as number) ?? 1) : null;
+const idOf = (node: PMNode | null | undefined): HiermarkBlockId | null =>
+  (node?.attrs?.dataBlockId as string | null) ?? null;
+
+const hiddenDeco = (pos: number, node: PMNode): Decoration =>
+  Decoration.node(pos, pos + node.nodeSize, { class: "hiermark-folded" }, { hidden: true });
+
+function toggleDeco(
+  pos: number,
+  blockId: HiermarkBlockId,
+  collapsed: boolean,
+  ctx: BlockFoldContext,
+): Decoration {
+  return Decoration.widget(
+    pos + 1,
+    () => foldToggle(blockId, collapsed, () => ctx.onToggle(blockId)),
+    { side: -1, key: `fold-${blockId}-${collapsed}`, ignoreSelection: true },
+  );
+}
+
 function build(doc: PMNode, getContext: () => BlockFoldContext | null): DecorationSet {
   const ctx = getContext();
   if (!ctx) return DecorationSet.empty;
 
   // Collect top-level node metas (heading level + block id) in document order.
   const metas: FoldNodeMeta[] = [];
-  const positions: { pos: number; size: number }[] = [];
+  const nodes: { pos: number; node: PMNode }[] = [];
   doc.forEach((node, pos) => {
-    const level = node.type.name === "heading" ? ((node.attrs?.level as number) ?? 1) : null;
-    metas.push({ level, id: (node.attrs?.dataBlockId as string | null) ?? null });
-    positions.push({ pos, size: node.nodeSize });
+    metas.push({ level: levelOf(node), id: idOf(node) });
+    nodes.push({ pos, node });
   });
 
   const { hidden, toggleCollapsed } = computeFold(metas, ctx.folded);
   const decos: Decoration[] = [];
   metas.forEach((meta, i) => {
-    const { pos, size } = positions[i]!;
-    if (hidden[i]) {
-      decos.push(Decoration.node(pos, pos + size, { class: "hiermark-folded" }));
-    }
+    const { pos, node } = nodes[i]!;
+    if (hidden[i]) decos.push(hiddenDeco(pos, node));
     const collapsed = toggleCollapsed[i];
-    if (collapsed != null && meta.id) {
-      const blockId = meta.id;
-      decos.push(
-        Decoration.widget(
-          pos + 1,
-          () => foldToggle(blockId, collapsed, () => ctx.onToggle(blockId)),
-          {
-            side: -1,
-            key: `fold-${blockId}-${collapsed}`,
-            ignoreSelection: true,
-          },
-        ),
-      );
-    }
+    if (collapsed != null && meta.id) decos.push(toggleDeco(pos, meta.id, collapsed, ctx));
   });
 
   return DecorationSet.create(doc, decos);
+}
+
+/** Whether any top-level node in `from..to` is a heading. */
+function hasHeading(doc: PMNode, from: number, to: number): boolean {
+  let found = false;
+  doc.nodesBetween(from, to, (node) => {
+    if (node.type.name === "heading") found = true;
+    return false; // top level only
+  });
+  return found;
+}
+
+/**
+ * Update after a document change without visiting the whole document.
+ *
+ * Folding is a function of the top-level blocks' kind, heading level and id,
+ * so a change inside one top-level block (typing included) only moves the
+ * decorations. A change to the top-level blocks themselves that involves no
+ * heading (Enter in a paragraph, a pasted or deleted run of paragraphs, a
+ * remote insert) leaves every section boundary where it was: the new blocks
+ * are hidden exactly when the block before them is hidden or is a folded
+ * heading, and only that block's toggle can change (it may have gained or
+ * lost its section). Anything that adds, removes or changes a top-level
+ * heading moves section boundaries for the rest of the document and rebuilds.
+ */
+function update(
+  value: DecorationSet,
+  before: PMNode,
+  doc: PMNode,
+  getContext: () => BlockFoldContext | null,
+): DecorationSet {
+  const ctx = getContext();
+  const diff = diffDocs(before, doc);
+  if (!ctx || !diff) return ctx ? value : DecorationSet.empty;
+  const mapped = value.map(diff.mapping, doc);
+  if (diff.text || diff.depth) return mapped;
+  const { from, oldTo, newTo } = diff;
+  if (hasHeading(before, from, oldTo) || hasHeading(doc, from, newTo)) {
+    return build(doc, getContext);
+  }
+
+  const add: Decoration[] = [];
+  const remove: Decoration[] = [];
+  const prev = doc.resolve(from).nodeBefore;
+  if (prev) {
+    const prevPos = from - prev.nodeSize;
+    const id = idOf(prev);
+    const level = levelOf(prev);
+    const around = mapped.find(prevPos, prevPos + 1);
+    const prevHidden = around.some((d) => d.from === prevPos && d.spec.hidden);
+    if (prevHidden || (level != null && !!id && ctx.folded.has(id))) {
+      doc.nodesBetween(from, newTo, (node, pos) => {
+        add.push(hiddenDeco(pos, node));
+        return false;
+      });
+    }
+    if (level != null && id) {
+      // The heading's section is whatever follows it: it may have changed.
+      const next = doc.nodeAt(from);
+      const nextLevel = next && levelOf(next);
+      const key =
+        next && (nextLevel == null || nextLevel > level)
+          ? `fold-${id}-${ctx.folded.has(id)}`
+          : null;
+      const toggle = around.find((d) => (d.spec.key as string | undefined)?.startsWith("fold-"));
+      if ((toggle?.spec.key ?? null) !== key) {
+        if (toggle) remove.push(toggle);
+        if (key) add.push(toggleDeco(prevPos, id, ctx.folded.has(id), ctx));
+      }
+    }
+  }
+  return mapped.remove(remove).add(doc, add);
 }
 
 /**
@@ -174,11 +251,7 @@ export const BlockFold = Extension.create<BlockFoldOptions>({
           apply(tr, value, _oldState, newState) {
             if (tr.getMeta(blockFoldKey)) return build(newState.doc, getContext);
             if (!tr.docChanged) return value;
-            // Folding is a function of the top-level blocks' kind, level and
-            // id. An inline edit changes none of those, so the decorations
-            // only move: map them instead of rebuilding every one.
-            if (inlineEditTouches(tr)) return value.map(tr.mapping, tr.doc);
-            return build(newState.doc, getContext);
+            return update(value, tr.before, newState.doc, getContext);
           },
         },
         props: {

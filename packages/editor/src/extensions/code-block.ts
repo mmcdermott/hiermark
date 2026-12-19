@@ -1,5 +1,9 @@
 import { CodeBlockLowlight } from "@tiptap/extension-code-block-lowlight";
+import { Plugin } from "@tiptap/pm/state";
+import type { DecorationSet } from "@tiptap/pm/view";
 import { common, createLowlight } from "lowlight";
+
+import { diffDocs } from "./doc-diff";
 
 /**
  * A lowlight instance preloaded with highlight.js' "common" grammar set (~35
@@ -46,6 +50,40 @@ export const HiermarkCodeBlock = CodeBlockLowlight.extend({
     const longest = Math.max(0, ...(body.match(/`+/g) ?? []).map((run) => run.length));
     const fence = "`".repeat(Math.max(3, longest + 1));
     return `${fence}${language}\n${body}\n${fence}`;
+  },
+
+  // The stock highlight plugin walks the whole document twice on EVERY
+  // transaction (caret moves included) to decide whether to highlight again.
+  // When the change provably involves no code block — the caret is outside one
+  // before and after, and none is in the changed range — its answer is always
+  // "keep the decorations, moved", so give that answer without the walks.
+  addProseMirrorPlugins() {
+    const name = this.name;
+    return (this.parent?.() ?? []).map((plugin) => {
+      const state = plugin.spec.state;
+      if (!state) return plugin;
+      return new Plugin<DecorationSet>({
+        ...plugin.spec,
+        state: {
+          ...state,
+          apply(tr, value: DecorationSet, oldState, newState) {
+            if (!tr.docChanged) return value;
+            const diff = diffDocs(tr.before, tr.doc);
+            let code = !diff;
+            const check = (node: { type: { name: string } }) => {
+              if (node.type.name === name) code = true;
+            };
+            check(oldState.selection.$head.parent);
+            check(newState.selection.$head.parent);
+            if (!code) tr.before.nodesBetween(diff!.from, diff!.oldTo, check);
+            if (!code) tr.doc.nodesBetween(diff!.from, diff!.newTo, check);
+            return code
+              ? (state.apply.call(plugin, tr, value, oldState, newState) as DecorationSet)
+              : value.map(diff!.mapping, tr.doc);
+          },
+        },
+      });
+    });
   },
 
   addNodeView() {

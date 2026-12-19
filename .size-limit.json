@@ -2,7 +2,7 @@
   {
     "name": "@hiermark/editor ESM (gzip)",
     "path": "packages/editor/dist/index.js",
-    "limit": "38 kB",
+    "limit": "40 kB",
     "gzip": true
   },
   {
