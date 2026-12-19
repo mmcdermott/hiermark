@@ -1,5 +1,47 @@
 # @hiermark/editor
 
+## 0.7.0
+
+### Minor Changes
+
+- 2e190d7: A document the server closes on an open socket is now reported and re-opened (#146).
+
+  Hocuspocus `closeConnections(documentName)` closes one document with a protocol
+  message and leaves the WebSocket open, so no `status` event follows. The editor
+  stayed on `"synced"` and nothing re-opened the document: later edits were
+  queued by the server and never applied.
+
+  - New status `"closed"`: the server closed this document while the transport
+    stayed up. Reported as soon as the server says so; the editor stays mounted.
+  - By default the editor then re-opens the document (about 500 ms later, with a
+    freshly resolved token): `"connecting"` → `"synced"`, or `"unauthorized"` +
+    `onError` if the server now rejects it.
+  - New option `collaboration.reattachOnServerClose?: boolean` (default `true`).
+    `false` leaves the session on `"closed"` for the host to handle.
+  - `maxRetries` also bounds consecutive re-opens with no sync in between; past
+    it the session stays on `"closed"`.
+  - `HiermarkCollaborationProvider`: the editor now listens to `close` (acted on
+    only while the transport is up), and calls the new optional `reattach()`.
+    The built-in Hocuspocus transport implements it; a custom provider without
+    it is re-opened through `runtime.connect()`.
+
+  Hosts that switch exhaustively over `HiermarkCollaborationStatus` need a
+  `"closed"` case.
+
+### Patch Changes
+
+- 2e13273: A document change now decorates only what changed, instead of every block (#138).
+
+  The gutter, fold and annotation plugins find the one range that differs between the old and the new document by node identity, move every other decoration along with the text, and decorate only that range again. This covers typing, Enter, paste, undo and redo, `setContent` and a collaborator's edit arriving through Yjs — a remote edit used to rebuild everything, because it arrives as a single step replacing the whole document. In jsdom a keystroke in a 1,000-block document went from about 4.4 ms to 0.9 ms, in a 5,000-block one from about 95 ms to 14 ms, and Enter from 760 ms to about 180 ms; what is left is ProseMirror's own view update, not the editor's plugins.
+
+  Nothing changes in what is rendered or in the API. Three things are done differently underneath:
+
+  - The `hiermark-block` class on paragraphs, headings, quotes and list items is set by a node view that renders the node exactly as its schema does, not by a node decoration per block. A node view of your own for one of those node types still takes precedence; the editor notices and decorates that type as before.
+  - A recognizer is run again for a block when its text changed or when the edit moved it in the block tree (its `parentId`, `childIds`, `order` or `depth`), no longer for every block on every structural edit.
+  - The syntax highlighter no longer walks the whole document twice per transaction when no code block is involved.
+
+  `pnpm -F @hiermark/editor bench` measures the per-keystroke cost against document size.
+
 ## 0.6.0
 
 ### Minor Changes
