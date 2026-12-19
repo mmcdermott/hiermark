@@ -1104,6 +1104,9 @@ function HiermarkEditorInner<AnnotationData = unknown>(
   );
 }
 
+/** Pause before re-opening a document the server closed, so its teardown settles. */
+const SERVER_CLOSE_REATTACH_DELAY_MS = 500;
+
 /**
  * Collaboration gate (spec §5.14): owns the Y.Doc, opens the transport via the
  * runtime, and **mounts the bound editor only after the provider has really
@@ -1172,6 +1175,9 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
   const [error, setError] = useState<string | null>(null);
   // Bump to force a manual reconnect (the Retry affordance).
   const [retryToken, setRetryToken] = useState(0);
+  // Server-closed documents re-opened in a row without a sync in between; a
+  // ref because re-opening through the runtime re-runs the connect effect.
+  const reattachesRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -1179,6 +1185,7 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
     let subscriptions: [string, (...args: any[]) => void][] = [];
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let syncTimer: ReturnType<typeof setTimeout> | undefined;
+    let reattachTimer: ReturnType<typeof setTimeout> | undefined;
     let everSynced = false;
     let lastStatus: HiermarkCollaborationStatus | null = null;
     const setStatus = (s: HiermarkCollaborationStatus) => {
@@ -1197,6 +1204,7 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
     const markSynced = () => {
       if (syncTimer) clearTimeout(syncTimer);
       everSynced = true;
+      reattachesRef.current = 0;
       setSynced(true);
       setTimedOut(false);
       setStatus("synced");
@@ -1218,8 +1226,42 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
         // the `status` event reports that transition.
         if (!cancelled && e?.state !== false) markSynced();
       });
+      // Whether the transport itself is open. A `close` while it is means the
+      // server closed this one document (Hocuspocus `closeConnections(name)`):
+      // no `status` event follows and nothing re-opens it, so without this the
+      // session sat on "synced" with edits going nowhere.
+      let transportUp = true;
+      on("close", () => {
+        if (cancelled || !transportUp) return;
+        // After a rejected token the server has nothing open to close, and
+        // re-presenting the token would only loop.
+        if (lastStatus === "unauthorized" || lastStatus === "error") return;
+        if (reattachTimer) clearTimeout(reattachTimer);
+        setStatus("closed");
+        if (cbRef.current.reattachOnServerClose === false) return;
+        if (reattachesRef.current >= maxRetries) return;
+        reattachTimer = setTimeout(() => {
+          // A transport drop in the meantime re-opens the document itself.
+          if (cancelled || !transportUp || lastStatus !== "closed") return;
+          reattachesRef.current += 1;
+          if (!p.reattach) {
+            // Unknown transport: open a new provider through the runtime.
+            setRetryToken((t) => t + 1);
+            return;
+          }
+          setStatus("connecting");
+          void Promise.resolve()
+            .then(() => p.reattach!())
+            .catch((err: unknown) => {
+              if (cancelled) return;
+              setStatus("closed");
+              cbRef.current.onError?.(err instanceof Error ? err : new Error(String(err)));
+            });
+        }, SERVER_CLOSE_REATTACH_DELAY_MS);
+      });
       on("status", (e?: { status?: string }) => {
         if (cancelled) return;
+        transportUp = e?.status === "connected";
         if (e?.status === "disconnected") setStatus("disconnected");
         else if (e?.status === "connecting") setStatus("connecting");
         else if (e?.status === "connected") setStatus(p.synced ? "synced" : "connected");
@@ -1296,6 +1338,7 @@ function CollabHiermarkEditor<AnnotationData = unknown>(
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (syncTimer) clearTimeout(syncTimer);
+      if (reattachTimer) clearTimeout(reattachTimer);
       setProvider(null);
       setSynced(false);
       setTimedOut(false);
