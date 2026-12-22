@@ -53,8 +53,12 @@ pnpm add @hiermark/editor react react-dom @tiptap/pm yjs
 - **Rich content** — inline + display KaTeX math (click to edit the LaTeX),
   highlighted code blocks (copy + language picker + soft-wrap), GFM tables, and
   images uploaded through a host `onImageUpload` handler.
-- **Links** — click a link or press `Mod-k` to edit it; dangerous schemes are
-  stripped (a built-in `Sanitize` extension).
+- **Links** — click a link to see its popover, press `Mod-k` (on a selection, or
+  with the caret in a link) to edit it, or type `[text](url)`; dangerous schemes
+  are stripped (a built-in `Sanitize` extension).
+- **Markdown as you type and paste** — the usual input rules, plus a typed
+  header row + delimiter row becoming a table; pasted plain-text markdown
+  arrives as blocks (see [Typing, pasting and the keyboard](#typing-pasting-and-the-keyboard)).
 - **Source mode** — `handle.setMode("source")` swaps to a raw-markdown textarea
   and re-parses, preserving block ids.
 - **Collaboration** — opt-in Yjs/Hocuspocus binding with visible remote cursors,
@@ -143,6 +147,55 @@ mechanics and do not fire `onChange` at all.
 A custom transport plugs in as `collaboration.runtime`; see
 `HiermarkCollaborationProvider` for the events the editor listens to.
 
+## Typing, pasting and the keyboard
+
+**Typed markdown.** Besides the stock input rules (`# `, `- `, `1. `, `> `,
+` ``` `, `[ ] `, `**bold**`, `*italic*`, `` `code` ``, `$math$`):
+
+- `[text](url)` becomes a link as the closing parenthesis is typed, when the
+  target passes the link policy (`isAllowedLinkHref`); anything else stays text.
+- `| a | b |`, Enter, `| --- | --- |`, Enter becomes a table, caret in its first
+  body cell.
+- Emphasis follows CommonMark flanking: `4 * 8 * 2` and `a _ b _ c` stay as
+  typed.
+
+**Paste.** Plain text that is block-level markdown (a heading, list, `- [ ]`
+checklist, quote, fence, table or `$$` block on some line) is parsed like
+`value` and inserted as blocks; a checklist pasted into an empty checklist
+item continues that list. Shift+paste keeps the text literal, as does pasting
+into a code block. Prose with line breaks, and anything that comes with HTML,
+pastes as before — except that checklist HTML from Google Docs and from
+rendered GitHub markdown becomes task items.
+
+**Keyboard.**
+
+| Key                         | What it does                                                                                                                      |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `Mod-Home` / `Mod-End`      | Caret to the start / end of the document (`Shift` extends the selection)                                                          |
+| `Mod-k`                     | Edit the link at the caret, or link the selection                                                                                 |
+| `Alt-Enter`                 | Open the popover of the annotation at the caret (a citation, the block's chip)                                                    |
+| `Escape`                    | Close the open popover; otherwise move focus to the nearest focusable (`tabindex` ≥ 0) element around the editor, if there is one |
+| `Tab` to a chip / `+` / `▾` | Block chips, branch buttons and fold toggles are buttons: Enter / Space presses them                                              |
+
+Tabbing into the editor places the caret where it last was (the document start
+the first time).
+
+**Folding.** A folded section opens by itself when the caret or a selection
+enters it, and when Delete / Backspace would join across its edge, so hidden
+text is never edited or deleted unseen. Folds live in memory unless you pass
+`foldPersistenceKey` (kept in `localStorage` under `hiermark:folds:<key>`, by
+block id — load the document with stable ids) or persist them yourself from
+`onCollapsedChange`.
+
+**Accessibility notes.** Headings are named by their own text (`aria-label`),
+not by the controls drawn inside them; each branch button and fold toggle names
+its block ("Branch from: Weekly sync"); a custom `BlockBranchButton` slot gets
+`getBlockText()` for the same purpose; a task checkbox is named by its own
+line; remote carets are `aria-hidden` (announce presence in your own UI). The
+resting opacity of the branch `+` is `--hiermark-branch-rest-opacity` (default
+`0.78`, which keeps 3:1 against the surface; it is fully opaque on touch
+devices).
+
 ## Markdown fidelity
 
 What the editor writes is what it reads back — the test suite re-parses its own
@@ -156,6 +209,8 @@ output. Worth knowing:
 - `$…$` is math by the pandoc rule (no space just inside the delimiters, no
   digit after the closing `$`), so `$5 and $10` is two prices. A literal `$` is
   written as `\$` when a block holds more than one.
+- Underline has no markdown syntax: it is written as inline HTML,
+  `<u>text</u>`. The `++text++` form earlier versions wrote is still read.
 - Markdown that does not fit the schema (an image alone on a line, a heading
   inside a list item) is repaired on load rather than applied as is.
 

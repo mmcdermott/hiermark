@@ -83,6 +83,44 @@ export interface BlockFoldContext {
   folded: Set<HiermarkBlockId>;
   editable: boolean;
   onToggle: (blockId: HiermarkBlockId) => void;
+  /** Open these folded headings (an edit or a selection is about to touch what they hide). */
+  onReveal?: (blockIds: HiermarkBlockId[]) => void;
+  /** The current text of a block, for the toggle's accessible name. */
+  blockText?: (blockId: HiermarkBlockId) => string;
+}
+
+/**
+ * The folded headings hiding any top-level node that `from..to` touches.
+ * {@link foldedHeadingsHiding} answers for one position (the caret); a
+ * selection that merely passes over a folded section holds its hidden blocks
+ * too, and typing over it would delete them unseen.
+ */
+export function foldedHeadingsHidingRange(
+  doc: PMNode,
+  folded: ReadonlySet<HiermarkBlockId>,
+  from: number,
+  to: number,
+): HiermarkBlockId[] {
+  if (!folded.size || !doc.childCount) return [];
+  const size = doc.content.size;
+  const first = doc.resolve(Math.max(0, Math.min(from, size))).index(0);
+  const $to = doc.resolve(Math.max(0, Math.min(to, size)));
+  // A range ending exactly between two blocks does not touch the second.
+  const last = Math.max(first, $to.depth === 0 && to > from ? $to.index(0) - 1 : $to.index(0));
+  const stack: { level: number; id: HiermarkBlockId | null }[] = [];
+  const hiding = new Set<HiermarkBlockId>();
+  doc.forEach((node, _offset, index) => {
+    if (index > last) return;
+    const level = levelOf(node);
+    if (level != null) {
+      while (stack.length && stack[stack.length - 1]!.level >= level) stack.pop();
+    }
+    if (index >= first) {
+      for (const f of stack) if (f.id && folded.has(f.id)) hiding.add(f.id);
+    }
+    if (level != null) stack.push({ level, id: idOf(node) });
+  });
+  return [...hiding];
 }
 
 export interface BlockFoldOptions {
@@ -96,12 +134,23 @@ function foldToggle(
   blockId: HiermarkBlockId,
   collapsed: boolean,
   onToggle: () => void,
+  blockText: () => string,
 ): HTMLElement {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "hiermark-fold-toggle" + (collapsed ? " hiermark-fold-collapsed" : "");
   btn.textContent = collapsed ? "▸" : "▾";
-  btn.setAttribute("aria-label", collapsed ? "Expand section" : "Collapse section");
+  // Named after its heading, so a list of these controls tells them apart.
+  // The widget outlives edits to the heading, so the name is refreshed when
+  // the control is reached.
+  const name = () => {
+    const text = blockText().trim();
+    const action = collapsed ? "Expand section" : "Collapse section";
+    btn.setAttribute("aria-label", text ? `${action}: ${text}` : action);
+  };
+  name();
+  btn.addEventListener("focus", name);
+  btn.addEventListener("pointerenter", name);
   btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
   btn.setAttribute("data-hiermark-fold-for", blockId);
   btn.addEventListener("mousedown", (e) => e.preventDefault());
@@ -128,8 +177,20 @@ function toggleDeco(
 ): Decoration {
   return Decoration.widget(
     pos + 1,
-    () => foldToggle(blockId, collapsed, () => ctx.onToggle(blockId)),
-    { side: -1, key: `fold-${blockId}-${collapsed}`, ignoreSelection: true },
+    () =>
+      foldToggle(
+        blockId,
+        collapsed,
+        () => ctx.onToggle(blockId),
+        () => ctx.blockText?.(blockId) ?? "",
+      ),
+    {
+      side: -1,
+      key: `fold-${blockId}-${collapsed}`,
+      ignoreSelection: true,
+      // Enter / Space on the focused toggle is the toggle's, not an edit.
+      stopEvent: (event: Event) => event.type.startsWith("key"),
+    },
   );
 }
 
@@ -239,6 +300,36 @@ export const BlockFold = Extension.create<BlockFoldOptions>({
 
   addOptions() {
     return { getContext: () => null };
+  },
+
+  addKeyboardShortcuts() {
+    // A join across the edge of a folded section would pull hidden text into
+    // a visible block (Delete at the end of a folded heading) or push visible
+    // text into a hidden one (Backspace just after the section). Open the
+    // section instead; the key press is spent on that.
+    const guard = (direction: "forward" | "backward") => () => {
+      const ctx = this.options.getContext();
+      const { state } = this.editor;
+      const { $head, empty } = state.selection;
+      if (!ctx?.onReveal || !ctx.folded.size || !empty || !$head.depth) return false;
+      const atEdge =
+        direction === "forward"
+          ? $head.pos === $head.end(1) - ($head.depth - 1)
+          : $head.pos === $head.start(1) + ($head.depth - 1);
+      if (!atEdge) return false;
+      const neighbour = direction === "forward" ? $head.after(1) : $head.before(1) - 1;
+      if (neighbour < 0 || neighbour >= state.doc.content.size) return false;
+      const hiding = foldedHeadingsHiding(state.doc, ctx.folded, neighbour);
+      if (!hiding.length) return false;
+      ctx.onReveal(hiding);
+      return true;
+    };
+    return {
+      Delete: guard("forward"),
+      "Mod-Delete": guard("forward"),
+      Backspace: guard("backward"),
+      "Mod-Backspace": guard("backward"),
+    };
   },
 
   addProseMirrorPlugins() {

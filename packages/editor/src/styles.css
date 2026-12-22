@@ -26,6 +26,10 @@
   --hiermark-base-font-size: 15px;
   --hiermark-gutter-right: 2em;
   --hiermark-gutter-left: 1.4em;
+  /* How visible a block's branch "+" is before it is hovered or focused. The
+     default keeps it at 3:1 or better against the surface in both themes;
+     lower it for a quieter gutter (at the cost of that contrast). */
+  --hiermark-branch-rest-opacity: 0.78;
 }
 
 /* Dark theme — applied by the OS preference (unless a host opts a subtree into
@@ -73,7 +77,8 @@
   word-wrap: break-word;
   /* Reserve a left gutter for fold toggles and a right gutter for branch
      affordances, so neither is clipped by the editor / surface card edge. */
-  padding: 2px var(--hiermark-gutter-right) 2px var(--hiermark-gutter-left);
+  padding: 2px var(--hiermark-gutter-right) var(--hiermark-editor-padding-bottom, 1.25em)
+    var(--hiermark-gutter-left);
 }
 
 /* Raw-markdown source mode (handle.setMode("source")) ----------------------- */
@@ -552,7 +557,7 @@
 /* The document-level affordance is the ONLY branch point under root-only, so
    it rests visible rather than at the per-block ghost opacity. */
 .hiermark-root-gutter .hiermark-branch-button {
-  opacity: 0.6;
+  opacity: var(--hiermark-branch-rest-opacity, 0.78);
 }
 .hiermark-editor:hover .hiermark-root-gutter .hiermark-branch-button,
 .hiermark-root-gutter .hiermark-branch-button:focus-visible {
@@ -575,6 +580,9 @@
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
+  /* Never wider than the block plus its gutter: many chips shrink (each
+     ellipsizes) instead of running out of the left edge of the editor. */
+  max-width: calc(100% + var(--hiermark-gutter-right));
   pointer-events: none;
   /* Paint the branch markers ABOVE the canvas connector SVG (z-index:1) so the
      edges drawn from each child chip pass UNDER the markers instead of covering
@@ -600,8 +608,9 @@
   font-size: 0.95em;
   line-height: 1;
   cursor: pointer;
-  /* A faint resting state hints the affordance exists; full on hover/focus. */
-  opacity: 0.18;
+  /* A quieter resting state, full on hover/focus — but still visible enough
+     (3:1) to be found without a pointer to hover with. */
+  opacity: var(--hiermark-branch-rest-opacity, 0.78);
   transition:
     opacity 0.12s ease,
     background 0.12s ease,
@@ -612,17 +621,34 @@
 .hiermark-branch-button:focus-visible {
   opacity: 1;
 }
+/* No hover on a touch screen: the affordance is simply there. */
+@media (hover: none), (pointer: coarse) {
+  .hiermark-branch-button {
+    opacity: 1;
+  }
+}
 .hiermark-branch-button:hover {
   background: var(--hiermark-accent-soft);
   border-color: var(--hiermark-accent);
   color: var(--hiermark-accent);
 }
 
+/* Branch-child chips get a strip of their own under the block's text: the
+   block reserves it (`hiermark-block-branched`, set while the block has
+   children) and the chips sit in it, right-aligned next to the branch button.
+   They used to float over the right end of the block's first lines and cover
+   the words there. */
+.hiermark-editor .hiermark-block-branched {
+  padding-bottom: calc(var(--hiermark-base-font-size) * 1.75);
+}
 .hiermark-branch-children {
+  align-self: flex-end;
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   justify-content: flex-end;
   gap: 4px;
+  min-width: 0;
+  margin-bottom: 2px;
 }
 .hiermark-branch-child-chip {
   border: 1px solid var(--hiermark-surface-border);
@@ -635,6 +661,8 @@
   padding: 0 8px;
   line-height: 1.7;
   max-width: 9em;
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -709,6 +737,23 @@
   padding: 0 8px;
   margin-left: 6px;
   vertical-align: middle;
+}
+/* A chip that opens a popover is a <button>: undo the button look, keep the chip's. */
+button.hiermark-annotation-chip {
+  border: 0;
+  font-family: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+button.hiermark-annotation-chip:focus-visible,
+.hiermark-fold-toggle:focus-visible,
+.hiermark-branch-child-chip:focus-visible,
+.hiermark-branch-button:focus-visible {
+  outline: 2px solid var(--hiermark-accent);
+  outline-offset: 1px;
+}
+.hiermark-annotation-popover:focus {
+  outline: none;
 }
 .hiermark-annotation-chip-task {
   background: #eef1f6;
@@ -864,6 +909,30 @@
 .hiermark-image-field > span {
   font-weight: 600;
   letter-spacing: 0.02em;
+}
+/* An image that failed to load: a visible placeholder carrying its alt text
+   (set by the BrokenImage extension), instead of a blank gap. */
+.hiermark-editor .hiermark-image-broken {
+  display: inline-flex !important;
+  align-items: center;
+  min-width: 8em;
+  min-height: 2.6em;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0.3em 0.7em;
+  border: 1px dashed var(--hiermark-surface-border);
+  border-radius: 6px;
+  background: var(--hiermark-inline-code-bg);
+  color: var(--hiermark-muted);
+  font-size: 0.85em;
+  cursor: pointer;
+}
+.hiermark-editor .hiermark-image-broken::before {
+  content: attr(data-hiermark-broken-label);
+}
+.hiermark-editor .hiermark-image-broken img,
+.hiermark-editor .hiermark-image-broken [data-resize-handle] {
+  display: none;
 }
 /* Clicking an image opens the alt-text editor; hint that it is interactive. */
 .hiermark-editor[data-mode="rich"] .ProseMirror img {

@@ -311,6 +311,13 @@ export interface HiermarkBlockSlotProps {
    */
   mode: HiermarkBranchMode;
   onBranch: () => void;
+  /**
+   * The block's current text (a short preview), for an accessible name that
+   * tells one block's button from another's ("Branch from: Weekly sync").
+   * Read it when the name is needed — it is not re-rendered on every
+   * keystroke. Empty for the document-level affordance.
+   */
+  getBlockText?: () => string;
 }
 
 export interface HiermarkBranchChildChipProps {
@@ -672,6 +679,21 @@ export interface HiermarkEditorProps<AnnotationData = unknown> {
   highlightedBlockIds?: Iterable<HiermarkBlockId>;
   activeBlockId?: HiermarkBlockId | null;
   collapsedBlockIds?: Iterable<HiermarkBlockId>;
+  /**
+   * Remember which headings are folded across reloads, in `localStorage`
+   * under this key (`hiermark:folds:<key>`). Use a key that names the document
+   * for the current user (a document id). Folds are stored by block id, so
+   * the document must load with stable block ids (`tiptap-json` content, or a
+   * collaborative document). When a stored value exists it wins over
+   * `collapsedBlockIds` at mount. Omit to keep folds in memory only.
+   */
+  foldPersistenceKey?: string;
+  /**
+   * Fires when the set of folded headings changes (a toggle, a section opened
+   * because the caret or a selection entered it), for hosts that persist fold
+   * state themselves.
+   */
+  onCollapsedChange?: (blockIds: HiermarkBlockId[]) => void;
 
   branchChildren?: Record<HiermarkBlockId, HiermarkBranchChildSummary[]>;
   branchPolicy?: HiermarkBranchPolicy;

@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import type { GutterEntry } from "../extensions/block-gutter";
 import type {
   HiermarkBlockSlotProps,
@@ -20,14 +22,24 @@ export function DefaultBranchButton({
   blockType,
   mode,
   onBranch,
+  getBlockText,
 }: HiermarkBlockSlotProps) {
   const sibling = mode === "add-sibling";
+  // The button is not re-rendered while its block is typed in, so its name is
+  // read again whenever the button is reached (focus / hover).
+  const [, refresh] = useState(0);
+  const text = blockType === "root" ? "" : (getBlockText?.().trim() ?? "");
   // The document-level affordance (the synthetic root) branches the whole
-  // surface, not a block — say so.
+  // surface, not a block — say so. A block's button names its block, so a
+  // list of these buttons tells them apart.
   const subject = blockType === "root" ? "this document" : "this block";
-  const label = sibling
-    ? `Add a sibling branch from ${subject}`
-    : `Branch ${subject} into a new surface`;
+  const label = text
+    ? sibling
+      ? `Add a sibling branch from: ${text}`
+      : `Branch from: ${text}`
+    : sibling
+      ? `Add a sibling branch from ${subject}`
+      : `Branch ${subject} into a new surface`;
   return (
     <button
       type="button"
@@ -36,6 +48,8 @@ export function DefaultBranchButton({
       aria-label={label}
       data-hiermark-branch-for={blockId}
       data-hiermark-branch-mode={mode}
+      onFocus={() => refresh((n) => n + 1)}
+      onPointerEnter={() => refresh((n) => n + 1)}
       onMouseDown={(e) => e.preventDefault()}
       onClick={(e) => {
         e.preventDefault();
@@ -77,6 +91,8 @@ export interface BlockGutterAffordancesProps {
   branchChildren: HiermarkBranchChildSummary[];
   onBranch: (blockId: HiermarkBlockId, mode: HiermarkBranchMode) => void;
   onOpenChild: (child: HiermarkBranchChildSummary, blockId: HiermarkBlockId) => void;
+  /** The current text preview of a block (for the branch button's name). */
+  getBlockText?: (blockId: HiermarkBlockId) => string;
 }
 
 /**
@@ -92,6 +108,7 @@ export function BlockGutterAffordances({
   branchChildren,
   onBranch,
   onOpenChild,
+  getBlockText,
 }: BlockGutterAffordancesProps) {
   const BranchButton = slots?.BlockBranchButton ?? DefaultBranchButton;
   // The sibling-add affordance defaults to the (mode-aware) branch button, so a
@@ -124,6 +141,7 @@ export function BlockGutterAffordances({
           blockType={entry.blockType}
           mode={entry.mode}
           onBranch={() => onBranch(entry.blockId, entry.mode)}
+          getBlockText={() => getBlockText?.(entry.blockId) ?? ""}
         />
       )}
     </div>

@@ -157,9 +157,11 @@ export const HiermarkCodeBlock = CodeBlockLowlight.extend({
       const wrap = document.createElement("button");
       wrap.type = "button";
       wrap.className = "hiermark-code-wrap";
-      wrap.title = "Toggle soft wrap";
+      // A word, not a glyph: "↵" alone did not say what the control does.
+      wrap.title = "Wrap long lines instead of scrolling";
+      wrap.setAttribute("aria-label", "Wrap long lines");
       wrap.setAttribute("aria-pressed", "false");
-      wrap.textContent = "↵";
+      wrap.textContent = "Wrap";
       wrap.addEventListener("click", () => {
         wrapped = !wrapped;
         dom.setAttribute("data-wrap", String(wrapped));
@@ -211,6 +213,10 @@ export const HiermarkCodeBlock = CodeBlockLowlight.extend({
         // Let ProseMirror own everything inside the content; only ignore mutations
         // in our chrome (the header is contentEditable=false so PM already skips it).
         ignoreMutation(mutation) {
+          // Our own view-local attributes on the wrapper (`data-wrap`): without
+          // this ProseMirror redrew the block for them, which reset the wrap
+          // toggle the moment it was pressed.
+          if (mutation.type === "attributes" && mutation.target === dom) return true;
           return !code.contains(mutation.target) && header.contains(mutation.target);
         },
       };
