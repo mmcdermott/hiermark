@@ -83,27 +83,41 @@ export const Navigation = Extension.create<NavigationOptions>({
       new Plugin({
         key: navigationKey,
         view(view) {
-          // In the capture phase: the task item's own listener (on the
-          // checkbox) focuses the editor, which restores the editor's
-          // selection — the document start, in an editor not yet clicked into.
-          // Put the selection in the item first.
+          // The task item's own listener (on the checkbox) focuses the editor,
+          // which restores the editor's selection — the document start, in an
+          // editor not yet clicked into — so typing after ticking a box went
+          // to the top. Put the caret in the item instead: after that listener
+          // has run, never before it. A transaction dispatched first lets the
+          // item's node view re-sync the box to the document's (old) state,
+          // and the listener then reads that and toggles nothing.
           const onChange = (event: Event) => {
             const target = event.target instanceof HTMLElement ? event.target : null;
             const item = target?.matches('input[type="checkbox"]')
               ? target.closest<HTMLElement>('ul[data-type="taskList"] > li')
               : null;
             if (!item || view.hasFocus() || !view.editable) return;
+            let pos: number;
             try {
-              // The end of the item's own line (its first textblock).
-              const doc = view.state.doc;
-              const first = Selection.findFrom(doc.resolve(view.posAtDOM(item, 0)), 1, true);
-              if (!first) return;
-              view.dispatch(
-                view.state.tr.setSelection(TextSelection.create(doc, first.$head.end())),
-              );
+              pos = view.posAtDOM(item, 0);
             } catch {
-              // An item the view cannot place: leave the selection alone.
+              return; // an item the view cannot place: leave the selection alone
             }
+            // A timeout, not a microtask: microtasks run between listeners.
+            setTimeout(() => {
+              if (view.isDestroyed) return;
+              try {
+                // The end of the item's own line (its first textblock). The
+                // toggle changes an attribute only, so `pos` still holds.
+                const doc = view.state.doc;
+                const first = Selection.findFrom(doc.resolve(pos), 1, true);
+                if (!first) return;
+                view.dispatch(
+                  view.state.tr.setSelection(TextSelection.create(doc, first.$head.end())),
+                );
+              } catch {
+                // The document changed under us: leave the selection alone.
+              }
+            }, 0);
           };
           view.dom.addEventListener("change", onChange, true);
           return { destroy: () => view.dom.removeEventListener("change", onChange, true) };
