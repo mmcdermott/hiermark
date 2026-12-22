@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,7 @@ import {
   closestCenter,
   useSensor,
   useSensors,
+  type Announcements,
   type DragEndEvent,
 } from "@dnd-kit/core";
 import {
@@ -172,6 +174,26 @@ function isPermutation(a: readonly string[], b: readonly string[]): boolean {
 // Module-level so the dnd-kit sensors (memoized on their options object) keep
 // one identity: inline options rebuilt the sensors on every canvas render,
 // which re-rendered every sortable surface through dnd-kit's context.
+/** Where Alt+Arrow is word / line movement inside text (macOS): there the
+ * surface shortcuts stay with the card and Escape is the way out of an editor. */
+const altArrowsEditText = () =>
+  typeof navigator !== "undefined" && /Mac|iP(hone|ad|od)/.test(navigator.platform ?? "");
+
+/** Controls inside an inactive card that keep their own click. Everything else
+ * — the title (even a host's title input), the header, the padding — opens the
+ * surface. A host opts an element out with `data-hiermark-no-activate`. */
+const CARD_CONTROLS =
+  "button, a[href], select, summary, label, [role='button'], [contenteditable], input[type='checkbox'], input[type='radio'], [data-hiermark-no-activate]";
+
+/** The editor's transient popovers (`hiermark-suggest-popover`,
+ * `hiermark-link-popover`, …): while one is open, Escape belongs to it. */
+const EDITOR_POPOVERS = "[class*='hiermark-'][class*='-popover']";
+
+const DND_INSTRUCTIONS = {
+  draggable:
+    "To reorder this surface among its siblings, press Space or Enter, move it with the arrow keys, then press Space or Enter again to drop it, or Escape to cancel.",
+};
+
 const POINTER_SENSOR_OPTIONS = { activationConstraint: { distance: 4 } };
 const KEYBOARD_SENSOR_OPTIONS = { coordinateGetter: sortableKeyboardCoordinates };
 
@@ -219,9 +241,9 @@ interface ItemProps {
   ) => void;
   sortable: boolean;
   depth: number;
-  /** 1-based position among this column's surfaces (ARIA tree). */
+  /** 1-based position among this column's surfaces. */
   posinset: number;
-  /** Total surfaces in this column (ARIA tree). */
+  /** Total surfaces in this column. */
   setsize: number;
 }
 
@@ -261,6 +283,8 @@ const SurfaceItem = memo(function SurfaceItem({
 }: ItemProps) {
   const surface = item.surface;
   const hasChildren = Object.keys(branchChildren).length > 0;
+  /** Set on mouse-down when the click it starts should open this card. */
+  const openOnClick = useRef(false);
   const edgeId = item.incomingEdge?.id ?? surface.id;
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: edgeId,
@@ -299,7 +323,7 @@ const SurfaceItem = memo(function SurfaceItem({
     .filter(Boolean)
     .join(" ");
 
-  // Slots (spec §6.11): the canvas keeps the outer treeitem <div> (ref/role/aria/dnd)
+  // Slots (spec §6.11): the canvas keeps the outer card <div> (ref/role/aria/dnd)
   // and lets a slot own the chrome inside. Omitted slots fall back to defaults.
   // Explicit activation affordances (Open, preview, outline) unmount on
   // success — without a focus hand-off a keyboard user lands on <body> and
@@ -316,7 +340,9 @@ const SurfaceItem = memo(function SurfaceItem({
     <PreviewSlot item={item} onActivate={onActivate} />
   ) : (
     <button type="button" className="hiermark-surface-preview" onClick={onActivate}>
-      {previewText(surface.content)}
+      {previewText(surface.content) || (
+        <span className="hiermark-surface-preview-empty">Empty</span>
+      )}
     </button>
   );
 
@@ -432,7 +458,13 @@ const SurfaceItem = memo(function SurfaceItem({
         onBranchRequest={(event) => createAndFocus(event.surfaceId, actions.branchFromBlock(event))}
         onSnapshotChange={(next) => actions.updateSnapshot(surface.id, next)}
         onActiveBlockChange={(blockId) => actions.activate(surface.id, blockId)}
-        onOpenBranchChild={(e) => actions.activate(e.childSurfaceId, null)}
+        // Following a chip is an explicit "go there": the caret follows too
+        // (without it, focus stayed in an editor that is about to condense
+        // to a card and fell to <body>).
+        onOpenBranchChild={(e) => {
+          actions.activate(e.childSurfaceId, null);
+          focusEditor(e.childSurfaceId, null);
+        }}
       />
     ) : (
       // Inactive cards (outline / card / rail). A SurfaceBody slot can replace
@@ -474,11 +506,15 @@ const SurfaceItem = memo(function SurfaceItem({
         // at its existing cursor position won't fire onActiveBlockChange (the
         // block id is unchanged), so focus-based activation is what keeps the
         // active surface correct. No-op when this surface is already active.
+        // Only for a mounted editor: a compact card is opened by a click (see
+        // the frame below) or its own buttons, never by focus passing through
+        // — activating on focus unmounted the preview button a keyboard user
+        // had just tabbed to and dropped them on <body>.
         onMouseDownCapture={() => {
-          if (item.pathState !== "active") actions.activate(surface.id, null);
+          if (isExpanded && item.pathState !== "active") actions.activate(surface.id, null);
         }}
         onFocusCapture={() => {
-          if (item.pathState !== "active") actions.activate(surface.id, null);
+          if (isExpanded && item.pathState !== "active") actions.activate(surface.id, null);
         }}
       >
         {bodyContent}
@@ -499,17 +535,37 @@ const SurfaceItem = memo(function SurfaceItem({
       className={frameClass}
       data-surface-id={surface.id}
       data-path-state={item.pathState}
-      role="treeitem"
-      // Roving tabindex: only the active surface's treeitem is tabbable; the
+      // A labelled group, not a `treeitem`: a card holds an editor and
+      // buttons, which a tree item may not, and a tree may only own tree
+      // items (the columns also hold group headers and "+" buttons). The
+      // active card is marked with `aria-current`; its place in the hierarchy
+      // is exposed as data attributes for hosts and styling.
+      role="group"
+      // Roving tabindex: only the active surface's card is tabbable; the
       // others are reachable through Alt+Arrow navigation (which focuses them).
       tabIndex={item.pathState === "active" ? 0 : -1}
-      aria-level={depth + 1}
-      aria-setsize={setsize}
-      aria-posinset={posinset}
+      data-depth={depth}
+      data-position={posinset}
+      data-set-size={setsize}
+      data-collapsed={hasChildren ? (collapsed ? "true" : "false") : undefined}
       aria-label={surface.title ?? "Untitled surface"}
       aria-current={item.pathState === "active" ? "true" : undefined}
-      aria-expanded={hasChildren ? (collapsed ? "false" : "true") : undefined}
       aria-busy={pending || undefined}
+      // A click anywhere on an inactive card that is not one of its controls
+      // opens it. Decided on mouse-down (the card may re-render before the
+      // click), where a text field — a host's title input — is also kept from
+      // taking focus: renaming is a second, deliberate click on the open card.
+      onMouseDownCapture={(event) => {
+        const target = event.target as HTMLElement;
+        openOnClick.current =
+          item.pathState !== "active" && !isExpanded && !target.closest(CARD_CONTROLS);
+        if (openOnClick.current && target.closest("input, textarea")) event.preventDefault();
+      }}
+      onClick={() => {
+        if (!openOnClick.current) return;
+        openOnClick.current = false;
+        onActivate();
+      }}
     >
       {Frame ? (
         <Frame item={item} mode={item.displayMode}>
@@ -628,6 +684,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   props: HiermarkCanvasProps<SurfaceMeta, EdgeMeta>,
 ) {
   const canvas = useHiermarkCanvas(props);
+  const helpId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   // Keyed on the path's CONTENT: the active path object is rebuilt on every
   // block change, and a new Set here would hand every surface with children a
@@ -771,6 +828,48 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     () => `${geometryKey}#${canvas.activeSurfaceId}`,
     [geometryKey, canvas.activeSurfaceId],
   );
+
+  // What a screen reader hears during a keyboard reorder: the surfaces' titles
+  // and positions, not dnd-kit's default "Draggable item <edge id>…".
+  const announcements = useMemo<Announcements>(() => {
+    type Item = { id: string | number; data: { current?: unknown } };
+    const title = (item: Item) => {
+      const { surfaces, branchEdges } = liveProps.current.props;
+      const edge = branchEdges.find((e) => e.id === item.id);
+      return surfaces[edge?.toSurfaceId ?? String(item.id)]?.title ?? "Untitled surface";
+    };
+    const slot = (item: Item) =>
+      (
+        item.data.current as
+          | { sortable?: { index: number; items: unknown[]; containerId: unknown } }
+          | undefined
+      )?.sortable;
+    const position = (item: Item) => {
+      const s = slot(item);
+      return s ? `position ${s.index + 1} of ${s.items.length}` : "";
+    };
+    const back = (active: Item) => `${title(active)} was put back.`;
+    const pickedUp = (active: Item) => `Picked up ${title(active)}, ${position(active)}.`;
+    return {
+      onDragStart: ({ active }) => pickedUp(active),
+      onDragOver: ({ active, over }) =>
+        // (dnd-kit reports "over itself" right after the pick-up.)
+        !over || slot(over)?.containerId !== slot(active)?.containerId
+          ? `${title(active)} cannot be dropped here.`
+          : over.id === active.id
+            ? pickedUp(active)
+            : `${title(active)} is at ${position(over)}.`,
+      onDragEnd: ({ active, over }) => {
+        const from = slot(active);
+        const to = over ? slot(over) : undefined;
+        if (!over || !from || !to || over.id === active.id || from.containerId !== to.containerId) {
+          return back(active);
+        }
+        return `Moved ${title(active)} ${from.index < to.index ? "after" : "before"} ${title(over)}, ${position(over)}.`;
+      },
+      onDragCancel: ({ active }) => `Reordering cancelled. ${back(active)}`,
+    };
+  }, []);
 
   const sensors = useSensors(
     useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
@@ -947,26 +1046,40 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   // (its own horizontal scroller). Never touches a vertical scroll position:
   // `scrollIntoView` scrolls every scrollable ancestor on both axes, which is
   // what moved the text under the caret.
-  const scrollRootHorizontally = useCallback((el: HTMLElement, align: "start" | "nearest") => {
-    const root = rootRef.current;
-    if (!root) return;
-    const rootRect = root.getBoundingClientRect();
-    const rect = el.getBoundingClientRect();
-    const style = typeof getComputedStyle === "function" ? getComputedStyle(root) : null;
-    const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0;
-    const padRight = style ? parseFloat(style.paddingRight) || 0 : 0;
-    const viewLeft = rootRect.left + padLeft;
-    const viewRight = rootRect.left + root.clientWidth - padRight;
-    let delta = 0;
-    if (align === "start") delta = rect.left - viewLeft;
-    else if (rect.left < viewLeft || rect.width > viewRight - viewLeft)
-      delta = rect.left - viewLeft;
-    else if (rect.right > viewRight) delta = rect.right - viewRight;
-    if (Math.abs(delta) < 1) return;
-    const left = root.scrollLeft + delta;
-    if (typeof root.scrollTo === "function") root.scrollTo({ left, behavior: scrollBehavior() });
-    else root.scrollLeft = left;
-  }, []);
+  // `lead` (the surface's parent) is kept in view with it when both fit: the
+  // pair is then what is aligned to the start, not the surface alone.
+  const scrollRootHorizontally = useCallback(
+    (el: HTMLElement, align: "start" | "nearest", lead?: HTMLElement) => {
+      const root = rootRef.current;
+      if (!root) return;
+      const rootRect = root.getBoundingClientRect();
+      let rect: { left: number; right: number; width: number } = el.getBoundingClientRect();
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(root) : null;
+      const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0;
+      const padRight = style ? parseFloat(style.paddingRight) || 0 : 0;
+      const viewLeft = rootRect.left + padLeft;
+      const viewRight = rootRect.left + root.clientWidth - padRight;
+      const leadLeft = lead?.getBoundingClientRect().left;
+      if (
+        leadLeft !== undefined &&
+        leadLeft < rect.left &&
+        rect.right - leadLeft <= viewRight - viewLeft
+      ) {
+        rect = { left: leadLeft, right: rect.right, width: rect.right - leadLeft };
+      }
+      let delta = 0;
+      if (align === "start") delta = rect.left - viewLeft;
+      else if (rect.left < viewLeft || rect.width > viewRight - viewLeft)
+        delta = rect.left - viewLeft;
+      else if (rect.right > viewRight) delta = rect.right - viewRight;
+      if (Math.abs(delta) < 1) return;
+      const left = root.scrollLeft + delta;
+      if (typeof root.scrollTo === "function") {
+        root.scrollTo({ left, behavior: scrollBehavior() });
+      } else root.scrollLeft = left;
+    },
+    [],
+  );
 
   // Reveal the branch anchored at the *selected block* — or, if that block has no
   // branch of its own, the nearest ancestor block in its document that does (so
@@ -1022,6 +1135,11 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   //    vertical position of the surface being edited is never touched.
   // A surface activated before it is rendered (a just-created branch whose
   // props have not landed) is retried once it appears, via `activeRendered`.
+  /** Stops the post-activation re-alignment (see the effect below). */
+  const settleRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => settleRef.current?.(), []);
+  const livePath = useRef(canvas.activePath.surfaceIds);
+  livePath.current = canvas.activePath.surfaceIds;
   const revealedRef = useRef<{ surfaceId: HiermarkSurfaceId | null; blockId: string | null }>({
     surfaceId: null,
     blockId: null,
@@ -1040,6 +1158,10 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     revealedRef.current = { surfaceId, blockId };
     if (surfaceChanged) {
       const el = surfaceEl(surfaceId);
+      const parentEl = () => {
+        const parentId = livePath.current.at(-2);
+        return parentId ? surfaceEl(parentId) : undefined;
+      };
       if (el) {
         const rect = el.getBoundingClientRect();
         const rootRect = rootRef.current?.getBoundingClientRect();
@@ -1049,8 +1171,34 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           typeof window !== "undefined" ? window.innerHeight : Number.POSITIVE_INFINITY,
         );
         const onScreen = rect.bottom > viewTop && rect.top < viewBottom;
-        if (onScreen) scrollRootHorizontally(el, "start");
-        else scrollSurfaceIntoView(surfaceId);
+        settleRef.current?.();
+        if (onScreen) {
+          const align = () => scrollRootHorizontally(el, "start", parentEl());
+          align();
+          // The scroll target is clamped to the layout of THIS moment, but the
+          // layout is still moving: the surface widens when its editor mounts
+          // and its parent narrows to a card. Aligning once left a new branch
+          // mostly off-screen on a narrow canvas. Re-align while the two
+          // surfaces settle, and stop as soon as the user scrolls or a second
+          // has passed.
+          const root = rootRef.current;
+          if (root && typeof ResizeObserver !== "undefined") {
+            const observer = new ResizeObserver(align);
+            observer.observe(el);
+            const parent = parentEl();
+            if (parent) observer.observe(parent);
+            const events = ["wheel", "touchstart", "pointerdown"] as const;
+            const stop = () => {
+              observer.disconnect();
+              clearTimeout(timer);
+              for (const type of events) root.removeEventListener(type, stop);
+              settleRef.current = null;
+            };
+            const timer = setTimeout(stop, 1000);
+            for (const type of events) root.addEventListener(type, stop, { passive: true });
+            settleRef.current = stop;
+          }
+        } else scrollSurfaceIntoView(surfaceId);
       }
     }
     if (blockId) revealBranchFromBlock(surfaceId, blockId);
@@ -1245,7 +1393,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       }),
     );
     if (colIdx < 0) return;
-    // Activating also moves DOM focus to the new treeitem — Alt+Arrow
+    // Activating also moves DOM focus to the new card — Alt+Arrow
     // navigation used to restyle the canvas while focus stayed put, so the
     // "navigation" was unreachable for keyboard users.
     const activateAndFocus = (id: HiermarkSurfaceId) => {
@@ -1276,16 +1424,55 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
     }
   };
 
+  // Escape leaves an editor: focus moves to the editor's card (Enter goes back
+  // in, Alt+Arrow moves on, Tab leaves the canvas). Taken in the CAPTURE phase,
+  // before the editor sees the key — ProseMirror binds Escape to "select the
+  // parent node", which would leave a whole-block selection behind for the
+  // next keystroke to replace. An open editor popover (type-ahead, link, math…)
+  // gets its Escape first.
+  const onKeyDownCapture = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement;
+    if (
+      event.key !== "Escape" ||
+      !behavior.enableKeyboardNavigation ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing ||
+      !(target.isContentEditable || target.closest("[contenteditable='true']")) ||
+      target.ownerDocument.querySelector(EDITOR_POPOVERS)
+    ) {
+      return;
+    }
+    const card = target.closest<HTMLElement>(".hiermark-surface");
+    if (!card) return;
+    event.preventDefault();
+    event.stopPropagation();
+    card.focus();
+  };
+
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!behavior.enableKeyboardNavigation) return;
     // Don't steal keys (Alt+Arrow word-nav, Cmd+Z editor-undo) from a focused
     // editor / input — those own their own undo + navigation.
     const target = event.target as HTMLElement;
-    if (
-      target.isContentEditable ||
-      target.closest(".hiermark-editor, input, textarea, [contenteditable='true']")
-    ) {
-      return;
+    if (target.closest("input, textarea, select")) return;
+    if (target.isContentEditable || target.closest(".hiermark-editor, [contenteditable='true']")) {
+      // …except Alt+Arrow, which moves between surfaces from inside an editor
+      // too where it is not text movement, and only when the editor did not
+      // use the key itself. (Escape, the other way out, is `onKeyDownCapture`.)
+      if (
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        altArrowsEditText() ||
+        !event.altKey ||
+        !event.key.startsWith("Arrow")
+      ) {
+        return;
+      }
     }
     // Cmd/Ctrl+Z undo / Cmd/Ctrl+Shift+Z (or Ctrl+Y) redo for sibling reorders,
     // when the focus is on the canvas chrome (not an editor, handled above).
@@ -1300,12 +1487,12 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
         return;
       }
     }
-    // Enter on a focused treeitem hands focus into that surface's editor —
+    // Enter on a focused card hands focus into that surface's editor —
     // the standard tree "activate/enter" gesture.
     if (event.key === "Enter") {
       const t = event.target as HTMLElement;
       const sid = t.getAttribute?.("data-surface-id");
-      if (sid && t.getAttribute("role") === "treeitem") {
+      if (sid && t.classList.contains("hiermark-surface")) {
         event.preventDefault();
         canvas.actions.activate(sid, null);
         focusEditor(sid, null);
@@ -1336,6 +1523,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
   return (
     <DndContext
       sensors={sensors}
+      accessibility={{ announcements, screenReaderInstructions: DND_INSTRUCTIONS }}
       collisionDetection={closestCenter}
       onDragStart={() => setDragging(true)}
       onDragEnd={(e) => {
@@ -1344,8 +1532,7 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
       }}
       onDragCancel={() => setDragging(false)}
     >
-      {/* Announce async create/delete/save activity. Kept OUTSIDE role="tree"
-          so the tree owns only group/treeitem children (axe aria-required-children). */}
+      {/* Announce async create/delete/save activity. */}
       <div className="hiermark-sr-only" aria-live="polite" role="status">
         {pendingCount > 0
           ? `${pendingCount} operation${pendingCount > 1 ? "s" : ""} in progress`
@@ -1359,6 +1546,10 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
             No surfaces to show.
           </div>
         ))}
+      <div id={helpId} hidden>
+        Press Enter on a surface to edit it, and Escape to leave its editor. Alt plus the arrow keys
+        move between surfaces.
+      </div>
       <div
         ref={rootRef}
         className={[
@@ -1387,11 +1578,13 @@ export function HiermarkCanvas<SurfaceMeta = unknown, EdgeMeta = unknown>(
           } as CSSProperties
         }
         tabIndex={0}
-        // role="tree" only when it actually owns treeitems (an empty tree is
-        // invalid); the empty placeholder is rendered as a sibling above.
-        role={hasSurfaces ? "tree" : undefined}
+        // A labelled group of column groups of surface groups (see the card's
+        // role above). The empty placeholder is rendered as a sibling above.
+        role={hasSurfaces ? "group" : undefined}
         aria-label={hasSurfaces ? "Canvas of linked surfaces" : undefined}
+        aria-describedby={hasSurfaces ? helpId : undefined}
         onKeyDown={onKeyDown}
+        onKeyDownCapture={onKeyDownCapture}
         onMouseOver={onPointerOver}
         onMouseLeave={() => hovered && setHovered(null)}
       >

@@ -220,3 +220,193 @@ test("reorder undo never sends a partial sibling list after a sibling was added 
   expect(await reorders()).toHaveLength(3);
   expect(await order()).toEqual(before);
 });
+
+// --- December 2026 interaction simulations (hiermark #155–#179) -------------
+
+const focusedSurface = (page) =>
+  page.evaluate(() => {
+    const el = document.activeElement;
+    const id = el?.closest("[data-surface-id]")?.getAttribute("data-surface-id") ?? "";
+    return `${id}:${el?.classList.contains("tiptap") ? "editor" : (el?.tagName ?? "")}`;
+  });
+const scrollLeft = (page) =>
+  page.evaluate(() => document.querySelector(".hiermark-canvas").scrollLeft);
+
+test("a card preview reads as the reader sees the text, not as markdown source (#155)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=deep");
+  await expect(page.locator(`${surface("s_c")} .hiermark-surface-preview`)).toHaveText(
+    "See [the proposal](https://example.org/p?a=1&b=2): $5 and $10, AT&T, a < b, snake_case, 2*3*4, a link and x_1.",
+  );
+});
+
+test("a keyboard reorder is announced with titles and positions, not ids (#159)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=siblings&delay=50");
+  const live = page.locator('[id^="DndLiveRegion"]');
+  const handle = page.locator(`${surface("s_a")} .hiermark-surface-drag`);
+  await handle.focus();
+  // The handle is described by instructions that name what is being moved.
+  const describedBy = await handle.getAttribute("aria-describedby");
+  await expect(page.locator(`[id="${describedBy}"]`)).toContainText("reorder this surface", {
+    ignoreCase: true,
+  });
+
+  await page.keyboard.press("Space");
+  await expect(live).toHaveText("Picked up Alpha, position 1 of 3.");
+  await page.keyboard.press("ArrowDown");
+  await expect(live).toHaveText("Alpha is at position 2 of 3.");
+  await page.keyboard.press("Space");
+  await expect(live).toHaveText("Moved Alpha after Beta, position 2 of 3.");
+  await expect
+    .poll(() => page.evaluate(() => window.__reorders ?? []))
+    .toEqual([["e_b", "e_a", "e_c"]]);
+
+  await expect(page.locator(surface("s_root"))).not.toHaveAttribute("aria-busy", "true");
+  await page.locator(`${surface("s_a")} .hiermark-surface-drag`).focus();
+  await page.keyboard.press("Space");
+  await expect(live).toHaveText("Picked up Alpha, position 2 of 3.");
+  // (dnd-kit starts listening for the keys a tick after the pick-up.)
+  await expect(async () => {
+    await page.keyboard.press("Escape");
+    await expect(live).toHaveText("Reordering cancelled. Alpha was put back.", { timeout: 500 });
+  }).toPass();
+  for (const text of await live.allInnerTexts()) expect(text).not.toMatch(/e_a|s_a|Draggable/);
+});
+
+test("the canvas is labelled groups with the active card marked, not a tree (#161)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=deep");
+  await expect(page.locator('[role="tree"], [role="treeitem"]')).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Canvas of linked surfaces" })).toBeVisible();
+  const root = page.getByRole("group", { name: "Short root", exact: true });
+  await expect(root).toHaveAttribute("aria-current", "true");
+  const alpha = page.getByRole("group", { name: "Alpha", exact: true });
+  await expect(alpha).not.toHaveAttribute("aria-current", "true");
+  // Every card is a group whose controls are ordinary named buttons inside it.
+  await expect(alpha.getByRole("button", { name: "Open" })).toBeVisible();
+});
+
+test("a click on an inactive card's title or on an empty card opens it (#172)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=deep");
+  // The empty surface offers a real target…
+  const preview = page.locator(`${surface("s_b")} .hiermark-surface-preview`);
+  await expect(preview).toHaveText("Empty");
+  expect((await preview.boundingBox()).height).toBeGreaterThanOrEqual(20);
+  // …and so does a card's title.
+  await page.locator(`${surface("s_b")} .hiermark-surface-title`).click();
+  await expect.poll(() => focusedSurface(page)).toBe("s_b:editor");
+  await page.keyboard.type("typed into beta");
+  await expect(page.locator(`${surface("s_b")} .tiptap`)).toContainText("typed into beta");
+
+  await preview.waitFor({ state: "detached" });
+  await page.locator(`${surface("s_c")} .hiermark-surface-preview`).click();
+  await expect.poll(() => focusedSurface(page)).toBe("s_c:editor");
+});
+
+test("a host title input opens an inactive card; a second click renames (#172)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=deep&header=input");
+  const title = page.locator(`${surface("s_b")} .fixture-title`);
+  await title.click();
+  await expect.poll(() => focusedSurface(page)).toBe("s_b:editor");
+  await expect(page.locator(surface("s_b"))).toHaveAttribute("data-path-state", "active");
+  // On the open card the same click is a rename.
+  await title.click();
+  await expect(title).toBeFocused();
+  await page.keyboard.press("End");
+  await page.keyboard.type("!");
+  await expect(title).toHaveValue("Beta!");
+});
+
+test("following a child chip keeps the parent in view and moves the caret (#173)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=deep");
+  await page.locator('[data-hiermark-branch-child="s_a"]').first().click();
+  await expect.poll(() => focusedSurface(page)).toBe("s_a:editor");
+  // Parent and child both fit: nothing scrolls away.
+  await page.waitForTimeout(700);
+  expect(await scrollLeft(page)).toBe(0);
+  const parent = await page.locator(surface("s_root")).boundingBox();
+  expect(parent.x).toBeGreaterThanOrEqual(0);
+  await page.keyboard.type("typed after the chip ");
+  await expect(page.locator(`${surface("s_a")} .tiptap`)).toContainText("typed after the chip");
+
+  // One level deeper the three no longer fit: the pair (parent, child) is
+  // what is aligned to the start, and it is fully visible.
+  await page.locator('[data-hiermark-branch-child="s_a1"]').first().click();
+  await expect.poll(() => focusedSurface(page)).toBe("s_a1:editor");
+  await expect.poll(() => scrollLeft(page)).toBeGreaterThan(400);
+  await page.waitForTimeout(700);
+  const width = await page.evaluate(() => document.querySelector(".hiermark-canvas").clientWidth);
+  const canvasBox = await page.locator(canvas).boundingBox();
+  const alpha = await page.locator(surface("s_a")).boundingBox();
+  const detail = await page.locator(surface("s_a1")).boundingBox();
+  expect(alpha.x).toBeGreaterThanOrEqual(canvasBox.x);
+  expect(detail.x + detail.width).toBeLessThanOrEqual(canvasBox.x + width + 1);
+});
+
+test("Escape leaves an editor for its card; Alt+Arrow moves on from inside one (#179)", async ({
+  page,
+}) => {
+  await open(page, "&scenario=deep");
+  const para = page.locator('[data-block-id="blk_p0"]');
+  await para.click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" abc");
+
+  await page.keyboard.press("Escape");
+  await expect.poll(() => focusedSurface(page)).toBe("s_root:DIV");
+  await expect(page.locator(surface("s_root"))).toBeFocused();
+  // Enter goes back in, with the caret where it was — not a whole-block
+  // selection that the next key would replace.
+  await page.keyboard.press("Enter");
+  await expect.poll(() => focusedSurface(page)).toBe("s_root:editor");
+  await page.keyboard.type("X");
+  await expect(para).toContainText("Body. abcX");
+
+  // From inside the editor (this is not macOS): Alt+Right descends to the
+  // surface's first child, Alt+Left comes back; focus lands on the card.
+  await page.keyboard.press("Alt+ArrowRight");
+  await expect.poll(() => focusedSurface(page)).toBe("s_a:DIV");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => focusedSurface(page)).toBe("s_a:editor");
+  await page.keyboard.press("Alt+ArrowLeft");
+  await expect.poll(() => focusedSurface(page)).toBe("s_root:DIV");
+  // The keyboard model is described on the canvas.
+  const help = await page.locator(canvas).getAttribute("aria-describedby");
+  await expect(page.locator(`[id="${help}"]`)).toContainText("Escape to leave its editor");
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("a newly branched surface is scrolled fully into view before typing starts (#164)", async ({
+    page,
+  }) => {
+    await open(page, "&delay=150");
+    await page.locator('[data-block-id="blk_p2"]').tap();
+    await page.locator('.hiermark-branch-button[data-hiermark-branch-for="blk_p2"]').tap();
+    const created = page.locator(surface("s_new0"));
+    await created.waitFor();
+    await expect.poll(() => focusedSurface(page)).toBe("s_new0:editor");
+    const inView = async () => {
+      const box = await created.boundingBox();
+      const view = await page.locator(canvas).boundingBox();
+      return box.x >= view.x && box.x + box.width <= view.x + view.width + 1;
+    };
+    await expect.poll(inView).toBe(true);
+    // …and it stays there once everything has settled and the user types.
+    await page.waitForTimeout(1200);
+    await page.keyboard.type("hello");
+    await expect(created.locator(".tiptap")).toContainText("hello");
+    expect(await inView()).toBe(true);
+  });
+});

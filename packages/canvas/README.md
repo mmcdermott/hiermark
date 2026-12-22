@@ -38,8 +38,34 @@ import "@hiermark/canvas/styles.css";
   its child surface, with hover and active-path emphasis.
 - **Slots everywhere** — replace the surface frame, header, preview, body,
   connector, add-sibling button, group/column headers, and empty states.
-- **Accessible** — ARIA tree semantics, a live status region, and reduced-motion
-  support.
+- **Accessible** — labelled groups (canvas → columns → surface cards, the active
+  card marked `aria-current`), a live status region, reorder announcements that
+  name the surfaces, and reduced-motion support.
+
+## Keyboard and pointer
+
+| Where focus is     | Key                      | What happens                                                                                                              |
+| ------------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| a surface card     | `Enter`                  | focus moves into that surface's editor                                                                                    |
+| a surface's editor | `Escape`                 | focus moves out to the card (an open editor popover — type-ahead, link, math — takes its `Escape` first)                  |
+| a card             | `Alt+←` `→` `↑` `↓`      | move to the parent / first child (of the active block, if it has one) / previous / next surface; focus lands on that card |
+| an editor          | `Alt+←` `→` `↑` `↓`      | the same, except on macOS, where Option+Arrow stays word / line movement: press `Escape` first                            |
+| a card             | `Alt+C`                  | collapse / expand the active surface's branches                                                                           |
+| the canvas chrome  | `Ctrl/Cmd+Z`, `Shift+…`  | undo / redo a sibling reorder                                                                                             |
+| a drag handle      | `Space`, arrows, `Space` | pick up, move, drop (announced as "Moved Methods after Introduction, position 2 of 3"); `Escape` cancels                  |
+
+A click anywhere on an **inactive** card that is not one of its controls opens the
+surface and puts the caret in its editor — including a click on a text input in
+your `SurfaceHeader` slot (a click-to-rename title): the input only takes the click
+once the card is open. Buttons, links, selects, checkboxes, labels and anything
+marked `data-hiermark-no-activate` keep their own click on an inactive card. An
+empty surface's default preview reads "Empty" so it is still a target.
+
+Each card is `<div class="hiermark-surface" role="group" aria-label="<title>">` with
+`data-surface-id`, `data-path-state`, `data-depth` (column), `data-position` /
+`data-set-size` (place in its column) and, when it has branches, `data-collapsed`.
+Set `behavior.enableKeyboardNavigation: false` to turn the shortcuts (including
+`Escape`) off.
 
 ## Saving
 
