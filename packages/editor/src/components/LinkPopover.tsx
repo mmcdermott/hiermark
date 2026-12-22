@@ -105,7 +105,10 @@ export function LinkPopover({
           inputMode="url"
           placeholder="https://…"
           aria-label="Link URL"
-          autoFocus
+          // Only when the popover was opened to edit (Mod-k). Opened by a click
+          // on the link it must not take the keyboard: the next keystrokes
+          // belong to the document.
+          autoFocus={open.focus !== false}
           value={href}
           onChange={(e) => setHref(e.target.value)}
           onKeyDown={(e) => {

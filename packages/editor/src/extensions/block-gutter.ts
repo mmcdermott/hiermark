@@ -1,7 +1,13 @@
 import { Extension } from "@tiptap/core";
 import { DOMSerializer, type DOMOutputSpec, type Node as PMNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
-import { Decoration, DecorationSet, type NodeViewConstructor } from "@tiptap/pm/view";
+import {
+  Decoration,
+  DecorationSet,
+  type EditorView,
+  type NodeView,
+  type NodeViewConstructor,
+} from "@tiptap/pm/view";
 
 import {
   branchModeFromSet,
@@ -40,7 +46,7 @@ export interface BlockGutterContext {
    */
   computeSnapshot: (doc: PMNode) => HiermarkSurfaceSnapshot;
   /** Receives the current gutter entries so React can portal affordances in. */
-  onGutter: (entries: GutterEntry[]) => void;
+  onGutter: (entries: GutterEntry[], view: EditorView) => void;
 }
 
 export interface BlockGutterOptions {
@@ -97,6 +103,9 @@ const widget = (pos: number, id: string, el: HTMLElement, root = false): Decorat
     side: -1,
     key: `gutter-${id}`,
     ignoreSelection: true,
+    // Enter / Space on a focused affordance is that button's, not an edit of
+    // the document (ProseMirror would otherwise split the block at the caret).
+    stopEvent: (event: Event) => event.type.startsWith("key"),
     ...(root ? { root } : {}),
   });
 
@@ -116,6 +125,9 @@ function decorate(
   const classes = viewClassed.has(node.type.name) ? [] : ["hiermark-block"];
   if (ctx && blockId === ctx.activeBlockId) classes.push("hiermark-block-active");
   if (ctx?.highlightedBlockIds?.has(blockId)) classes.push("hiermark-block-highlighted");
+  // A block with branch children shows their chips in a strip of its own
+  // under the text (see styles.css), so the chips never sit on the text.
+  if (ctx && (ctx.branchChildCounts[blockId] ?? 0) > 0) classes.push("hiermark-block-branched");
   if (classes.length) {
     out.push(Decoration.node(pos, pos + node.nodeSize, { class: classes.join(" ") }));
   }
@@ -251,6 +263,42 @@ function update(
 }
 
 /**
+ * A heading's fold toggle and branch affordances are widgets INSIDE the
+ * heading element (they are positioned against it), so its accessible name —
+ * computed from its content — began with their labels: "Collapse section,
+ * Branch this block into a new surface, Weekly sync". The heading is named by
+ * its own text instead (`aria-label`), kept current as the text changes; the
+ * controls stay where they are, reachable and separately named.
+ */
+function headingView(node: PMNode, element: Node, contentDOM: HTMLElement): NodeView {
+  const dom = element as HTMLElement;
+  let current = node;
+  const name = () => {
+    const text = current.textContent.trim();
+    if (text) dom.setAttribute("aria-label", text);
+    else dom.removeAttribute("aria-label");
+  };
+  name();
+  return {
+    dom,
+    contentDOM,
+    // Same node, new content: keep the element and refresh the name. Anything
+    // else (attributes, type) is redrawn, as it is without a view.
+    update(next) {
+      if (!next.sameMarkup(current)) return false;
+      current = next;
+      name();
+      return true;
+    },
+    // The name is ours; ProseMirror must not read it as a document change.
+    ignoreMutation: (mutation) =>
+      mutation.type === "attributes" &&
+      mutation.target === dom &&
+      mutation.attributeName === "aria-label",
+  };
+}
+
+/**
  * Node views that render a block exactly as its schema does and add the
  * `hiermark-block` class, for {@link VIEW_CLASSED}. They define nothing else,
  * so ProseMirror treats the node as it would without a view (it is redrawn
@@ -277,6 +325,14 @@ function blockClassViews(): Record<string, NodeViewConstructor> {
     ) {
       (dom as HTMLElement).classList.add("hiermark-block");
     }
+    // Each text block takes its direction from its own text, so a
+    // right-to-left paragraph in a left-to-right document reads correctly.
+    // (Set here and not through the schema: it is presentation, and must not
+    // appear in the saved document.)
+    if (node.isTextblock || node.type.name === "listItem") {
+      (dom as HTMLElement).setAttribute("dir", "auto");
+    }
+    if (node.type.name === "heading" && contentDOM) return headingView(node, dom, contentDOM);
     return contentDOM ? { dom, contentDOM } : { dom };
   };
   return Object.fromEntries(VIEW_CLASSED.map((type) => [type, view]));
@@ -348,7 +404,7 @@ export const BlockGutter = Extension.create<BlockGutterOptions>({
               const sig = st.entries.map((e) => `${e.blockId}:${e.mode}`).join(",");
               if (sig !== lastSig) {
                 lastSig = sig;
-                getContext()?.onGutter(st.entries);
+                getContext()?.onGutter(st.entries, view);
               }
             },
           };

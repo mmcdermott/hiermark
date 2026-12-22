@@ -8,6 +8,7 @@ import { Image } from "@tiptap/extension-image";
 import { Collaboration } from "@tiptap/extension-collaboration";
 import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 
+import type { Node as PMNode } from "@tiptap/pm/model";
 import type * as Y from "yjs";
 
 import { HIERMARK_COLLAB_FIELD } from "../collab/seed";
@@ -21,6 +22,10 @@ import { ImageEditor, type ImageEditorContext } from "./image-editor";
 import { LinkEditor, type LinkEditorContext } from "./link-editor";
 import { Sanitize, isSafeUri } from "./sanitize";
 import { TaskInputRules } from "./task-input-rules";
+import { typedMarkdownExtensions } from "./typed-markdown";
+import { MarkdownPaste } from "./markdown-paste";
+import { Navigation } from "./navigation";
+import { BrokenImage } from "./broken-image";
 import type { HiermarkCollaborationProvider, HiermarkCollaborationUser } from "../types";
 
 export interface HiermarkCollabBinding {
@@ -65,6 +70,33 @@ export interface HiermarkEditorExtensionOptions {
   linkEditor?: { getContext: () => LinkEditorContext | null };
   /** Wire image click to a host alt-text / title edit popover. */
   imageEditor?: { getContext: () => ImageEditorContext | null };
+  /** Whether a popover of the editor is open (Escape then closes it, nothing more). */
+  isPopoverOpen?: () => boolean;
+}
+
+/** The text of a task item's own line (its first block), without nested items. */
+function taskItemLabel(node: PMNode): string {
+  return node.firstChild?.textContent.trim() ?? "";
+}
+
+/**
+ * A remote collaborator's caret. Presence is the host's to announce (a
+ * presence list, a status region); the caret and its name label are drawn
+ * inside the text, so without `aria-hidden` a screen reader read the
+ * collaborator's name in the middle of the sentence.
+ */
+export function renderRemoteCaret(user: { name?: string | null; color?: string | null }) {
+  const caret = document.createElement("span");
+  caret.classList.add("collaboration-carets__caret");
+  caret.setAttribute("style", `border-color: ${user.color}`);
+  caret.setAttribute("aria-hidden", "true");
+  const label = document.createElement("div");
+  label.classList.add("collaboration-carets__label");
+  label.setAttribute("style", `background-color: ${user.color}`);
+  label.setAttribute("aria-hidden", "true");
+  label.append(document.createTextNode(user.name ?? ""));
+  caret.append(label);
+  return caret;
 }
 
 /**
@@ -86,6 +118,7 @@ export function createHiermarkEditorExtensions(
     isAllowedLinkHref,
     linkEditor,
     imageEditor,
+    isPopoverOpen,
   } = opts;
   const collaboration = opts.collaboration || !!collab;
 
@@ -93,6 +126,11 @@ export function createHiermarkEditorExtensions(
     StarterKit.configure({
       // Replaced by HiermarkCodeBlock (lowlight highlighting + copy button).
       codeBlock: false,
+      // Replaced by `typedMarkdownExtensions` (CommonMark-flanking emphasis
+      // input rules; underline written as `<u>`).
+      bold: false,
+      italic: false,
+      underline: false,
       // Restrict link schemes (stored-XSS): no javascript:/data: etc., and open
       // external links safely. The Sanitize extension below is the catch-all.
       // A host's isAllowedLinkHref override is authoritative on EVERY path —
@@ -109,10 +147,21 @@ export function createHiermarkEditorExtensions(
       // Yjs provides collaborative history; StarterKit's would conflict.
       ...(collaboration ? { undoRedo: false } : {}),
     }),
+    ...typedMarkdownExtensions(isAllowedLinkHref ? { isAllowedLinkHref } : {}),
     HiermarkCodeBlock,
     TaskList,
-    TaskItem.configure({ nested: true }),
+    TaskItem.configure({
+      nested: true,
+      // Named by its own line. The default reads the whole item, nested items
+      // included, as one run ("…First taskSecond task").
+      a11y: {
+        checkboxLabel: (node) => taskItemLabel(node) || "Empty task",
+      },
+    }),
     TaskInputRules,
+    MarkdownPaste,
+    Navigation.configure(isPopoverOpen ? { isPopoverOpen } : {}),
+    BrokenImage,
     // GFM tables (the snapshot already treats `table` as an opaque leaf block).
     TableKit.configure({ table: { resizable: true } }),
     // Inline image node — matches marked's inline `![alt](src)` token (so it
@@ -172,6 +221,7 @@ export function createHiermarkEditorExtensions(
         CollaborationCaret.configure({
           provider: collab.provider as any,
           ...(collab.user ? { user: collab.user } : {}),
+          render: renderRemoteCaret,
         }),
       );
     }

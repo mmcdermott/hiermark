@@ -32,7 +32,7 @@ import { seedSharedDoc } from "./collab/seed";
 import {
   BlockFold,
   blockFoldKey,
-  foldedHeadingsHiding,
+  foldedHeadingsHidingRange,
   type BlockFoldContext,
 } from "./extensions/block-fold";
 import {
@@ -152,6 +152,29 @@ function changeOriginOf(transaction: Transaction): HiermarkChangeOrigin {
   return meta?.isChangeOrigin && !meta.isUndoRedoOperation ? "remote" : "local";
 }
 
+/** Where folds are remembered when the host passes `foldPersistenceKey`. */
+const foldStorageKey = (key: string) => `hiermark:folds:${key}`;
+
+function readStoredFolds(key: string | undefined): HiermarkBlockId[] | null {
+  if (!key || typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(foldStorageKey(key));
+    const ids: unknown = raw ? JSON.parse(raw) : null;
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : null;
+  } catch {
+    return null; // storage unavailable (private mode, sandboxed frame) or corrupt
+  }
+}
+
+function writeStoredFolds(key: string, ids: HiermarkBlockId[]): void {
+  try {
+    if (ids.length) window.localStorage.setItem(foldStorageKey(key), JSON.stringify(ids));
+    else window.localStorage.removeItem(foldStorageKey(key));
+  } catch {
+    // Not being able to remember a fold is not worth an error.
+  }
+}
+
 /** A readable, distinct caret color when the host doesn't supply one. */
 const CARET_COLORS = [
   "#6f5cff",
@@ -224,8 +247,9 @@ function HiermarkEditorInner<AnnotationData = unknown>(
   const readyRef = useRef(false);
 
   // View-only fold state, seeded from collapsedBlockIds (spec §2.4, §8 fold).
+  // With `foldPersistenceKey`, what the user last left folded wins at mount.
   const [foldedSet, setFoldedSet] = useState<Set<HiermarkBlockId>>(
-    () => new Set(props.collapsedBlockIds ?? []),
+    () => new Set(readStoredFolds(props.foldPersistenceKey) ?? props.collapsedBlockIds ?? []),
   );
   const foldRef = useRef<BlockFoldContext | null>(null);
   // `collapsedBlockIds` stays live after mount: when its CONTENT changes the
@@ -243,23 +267,34 @@ function HiermarkEditorInner<AnnotationData = unknown>(
   // Open any folded section the caret has entered (Enter at the end of a
   // folded heading, arrowing down into it, a programmatic focus): hidden
   // content cannot show a caret, so the user would be typing blind.
-  const revealSelection = useCallback((state: EditorState) => {
-    const folded = foldRef.current?.folded;
-    if (!folded?.size) return;
-    const hiding = foldedHeadingsHiding(state.doc, folded, state.selection.head);
+  const revealBlocks = useCallback((hiding: HiermarkBlockId[]) => {
     if (!hiding.length) return;
     setFoldedSet((prev) => {
       const next = new Set(prev);
       for (const id of hiding) next.delete(id);
-      return next;
+      return next.size === prev.size ? prev : next;
     });
   }, []);
+  // The same for a selection that merely passes OVER a folded section
+  // (Shift+Down across a folded heading, select-all): it holds the hidden
+  // blocks, and typing would delete them without the user ever seeing them.
+  const revealSelection = useCallback(
+    (state: EditorState) => {
+      const folded = foldRef.current?.folded;
+      if (!folded?.size) return;
+      const { from, to } = state.selection;
+      revealBlocks(foldedHeadingsHidingRange(state.doc, folded, from, to));
+    },
+    [revealBlocks],
+  );
   // The annotation popover currently open (Floating UI).
   const [openAnnotation, setOpenAnnotation] = useState<OpenAnnotation | null>(null);
   // The math node being edited (click-to-edit LaTeX popover).
   const [openMath, setOpenMath] = useState<OpenMath | null>(null);
   // The link being edited (click / Mod-k popover).
   const [openLink, setOpenLink] = useState<LinkEditTarget | null>(null);
+  // Whether any popover is open, for the (build-once) Escape binding.
+  const popoverOpenRef = useRef(false);
   const linkEditCtxRef = useRef<LinkEditorContext>({ onEdit: () => {} });
   // The image being edited (alt text / title popover).
   const [openImage, setOpenImage] = useState<ImageEditTarget | null>(null);
@@ -412,6 +447,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
         imageUpload: { getContext: () => imageUploadRef.current },
         linkEditor: { getContext: () => linkEditCtxRef.current },
         imageEditor: { getContext: () => imageEditCtxRef.current },
+        isPopoverOpen: () => popoverOpenRef.current,
         ...(isAllowedImageSrc ? { isAllowedImageSrc } : {}),
         ...(isAllowedLinkHref ? { isAllowedLinkHref } : {}),
         onMathClick: (info) => {
@@ -419,6 +455,9 @@ function HiermarkEditorInner<AnnotationData = unknown>(
           if (!ed || !ed.isEditable) return;
           const el = ed.view.nodeDOM(info.pos) as HTMLElement | null;
           if (!el) return;
+          setOpenAnnotation(null);
+          setOpenLink(null);
+          setOpenImage(null);
           setOpenMath({ ...info, element: el });
         },
       }),
@@ -468,6 +507,11 @@ function HiermarkEditorInner<AnnotationData = unknown>(
         "aria-label": props.ariaLabel ?? (title ? `Markdown editor: ${title}` : "Markdown editor"),
         "aria-multiline": "true",
       },
+      // Keep the caret's line clear of the viewport edge while typing or
+      // moving through a long document (ProseMirror's default is 5px, which
+      // leaves the line touching the bottom).
+      scrollThreshold: { top: 24, right: 5, bottom: 48, left: 5 },
+      scrollMargin: { top: 24, right: 5, bottom: 48, left: 5 },
     },
     ...initialContent,
     onUpdate({ editor, transaction }) {
@@ -507,11 +551,29 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     },
   });
   editorRef.current = editor;
+  popoverOpenRef.current =
+    !!openAnnotation || !!openMath || !!openLink || !!openImage || suggest.active;
+  // One popover at a time: each anchors to its own place, and two open at once
+  // stacked on top of each other.
+  const closePopovers = () => {
+    setOpenAnnotation(null);
+    setOpenMath(null);
+    setOpenLink(null);
+    setOpenImage(null);
+  };
   // Link editing: the extension reports a click / Mod-k; we open the popover.
-  linkEditCtxRef.current = { onEdit: (target) => setOpenLink(target) };
+  linkEditCtxRef.current = {
+    onEdit: (target) => {
+      closePopovers();
+      setOpenLink(target);
+    },
+    onDismiss: () => setOpenLink(null),
+  };
   imageEditCtxRef.current = {
     onEdit: (target) => {
-      if (editor?.isEditable) setOpenImage(target);
+      if (!editor?.isEditable) return;
+      closePopovers();
+      setOpenImage(target);
     },
   };
   const applyImage = useCallback(
@@ -701,13 +763,34 @@ function HiermarkEditorInner<AnnotationData = unknown>(
     });
   }, []);
 
+  // Remember folds (when asked to) and tell the host about them — after
+  // mount only: the initial state is the host's own / the stored one.
+  const foldsReported = useRef(foldedSet);
+  const onCollapsedChangeRef = useRef(props.onCollapsedChange);
+  onCollapsedChangeRef.current = props.onCollapsedChange;
+  const foldPersistenceKey = props.foldPersistenceKey;
+  useEffect(() => {
+    if (foldsReported.current === foldedSet) return;
+    foldsReported.current = foldedSet;
+    const ids = [...foldedSet];
+    if (foldPersistenceKey) writeStoredFolds(foldPersistenceKey, ids);
+    onCollapsedChangeRef.current?.(ids);
+  }, [foldedSet, foldPersistenceKey]);
+
   // Keep the fold context current and rebuild fold decorations.
   useEffect(() => {
-    foldRef.current = { folded: foldedSet, editable, onToggle: toggleFold };
+    foldRef.current = {
+      folded: foldedSet,
+      editable,
+      onToggle: toggleFold,
+      onReveal: revealBlocks,
+      blockText: (id) =>
+        editorRef.current ? (snapshotOf(editorRef.current).blocks[id]?.textPreview ?? "") : "",
+    };
     if (editor) {
       editor.view.dispatch(editor.state.tr.setMeta(blockFoldKey, true));
     }
-  }, [editor, foldedSet, editable, toggleFold]);
+  }, [editor, foldedSet, editable, toggleFold, revealBlocks, snapshotOf]);
 
   // Normalize the host's iterable into a Set memoized by CONTENT, so a fresh
   // iterable with the same ids doesn't force a decoration rebuild every render.
@@ -731,7 +814,14 @@ function HiermarkEditorInner<AnnotationData = unknown>(
       editable,
       branchChildCounts,
       computeSnapshot,
-      onGutter: setGutterEntries,
+      // Only from the live editor. Under React StrictMode (and any remount)
+      // a discarded editor can still report once more; its containers are
+      // detached, and taking them emptied every gutter of the live one.
+      onGutter: (entries, view) => {
+        const live = editorRef.current;
+        if (live && !live.isDestroyed && live.view !== view) return;
+        setGutterEntries(entries);
+      },
     };
     if (editor) {
       editor.view.dispatch(editor.state.tr.setMeta(blockGutterKey, true));
@@ -755,7 +845,12 @@ function HiermarkEditorInner<AnnotationData = unknown>(
           surfaceId,
           rootBlockId,
           computeSnapshot,
-          onOpen: (hit, element) => setOpenAnnotation({ hit, element }),
+          onOpen: (hit, element, opts) => {
+            setOpenMath(null);
+            setOpenLink(null);
+            setOpenImage(null);
+            setOpenAnnotation({ hit, element, ...(opts?.keyboard ? { keyboard: true } : {}) });
+          },
         }
       : null;
     if (editor) {
@@ -1059,6 +1154,9 @@ function HiermarkEditorInner<AnnotationData = unknown>(
             branchChildren={props.branchChildren?.[entry.blockId] ?? []}
             onBranch={handleBranch}
             onOpenChild={handleOpenChild}
+            getBlockText={(id) =>
+              editor ? (snapshotOf(editor).blocks[id]?.textPreview ?? "") : ""
+            }
           />,
           container,
           entry.blockId,
@@ -1070,6 +1168,7 @@ function HiermarkEditorInner<AnnotationData = unknown>(
         context={(props.annotationContext ?? {}) as AnnotationData}
         onClose={() => setOpenAnnotation(null)}
         update={applyAnnotationEdit}
+        onRequestEditorFocus={() => editor?.commands.focus()}
       />
       <SuggestPopoverComp
         state={suggest}

@@ -31,8 +31,16 @@ export interface AnnotationLayerContext<Ctx = unknown> {
    * for this doc instead of walking it again. Falls back to a fresh projection.
    */
   computeSnapshot?: (doc: PMNode) => HiermarkSurfaceSnapshot;
-  /** Called when an annotation with a render component is clicked. */
-  onOpen?: (hit: HiermarkAnnotationHit, element: HTMLElement) => void;
+  /**
+   * Called when an annotation with a render component is opened: clicked, or
+   * (`keyboard: true`) activated from the keyboard, in which case the popover
+   * takes focus.
+   */
+  onOpen?: (
+    hit: HiermarkAnnotationHit,
+    element: HTMLElement,
+    opts?: { keyboard?: boolean },
+  ) => void;
 }
 
 interface AnnotationPluginValue {
@@ -142,14 +150,52 @@ export function resolveHitDocRange(
   return range;
 }
 
-function chipEl(hit: HiermarkAnnotationHit): HTMLElement {
-  const span = document.createElement("span");
-  span.className = `hiermark-annotation-chip hiermark-annotation-chip-${hit.type}`;
-  span.contentEditable = "false";
-  span.setAttribute("data-annotation-id", hit.id);
-  span.setAttribute("data-annotation-type", hit.type);
-  span.textContent = hit.label ?? hit.type;
-  return span;
+/**
+ * A block chip. One that opens a popover is a real `<button>` — focusable,
+ * activated by Enter / Space, announced with a name — so it is reachable
+ * without a pointer; a chip that only labels its block stays a `<span>`.
+ */
+function chipEl(hit: HiermarkAnnotationHit, clickable: boolean): HTMLElement {
+  const el = document.createElement(clickable ? "button" : "span");
+  el.className = `hiermark-annotation-chip hiermark-annotation-chip-${hit.type}`;
+  el.contentEditable = "false";
+  el.setAttribute("data-annotation-id", hit.id);
+  el.setAttribute("data-annotation-type", hit.type);
+  el.textContent = hit.label ?? hit.type;
+  if (clickable) {
+    (el as HTMLButtonElement).type = "button";
+    el.setAttribute("aria-haspopup", "dialog");
+    el.setAttribute("aria-label", hit.label ? `${hit.type}: ${hit.label}` : hit.type);
+    // Keep the editor's selection where it is when the chip is pressed.
+    el.addEventListener("mousedown", (e) => e.preventDefault());
+  }
+  return el;
+}
+
+/**
+ * The annotation to open from the keyboard at the caret: an inline one the
+ * caret is in or touching, else the chip of the caret's block.
+ */
+function hitAtCaret(
+  value: AnnotationPluginValue,
+  doc: PMNode,
+  pos: number,
+): HiermarkAnnotationHit | null {
+  const clickable = (spec: { hit?: HiermarkAnnotationHit }) => !!spec.hit;
+  const inline = value.decoSet.find(pos, pos, clickable).find((d) => d.from < d.to);
+  if (inline) return inline.spec.hit as HiermarkAnnotationHit;
+  const $pos = doc.resolve(pos);
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const node = $pos.node(depth);
+    if (!isHiermarkBlockNode(node, $pos.node(depth - 1))) continue;
+    const id = node.attrs?.dataBlockId as string | null;
+    const start = $pos.before(depth);
+    const chip = value.decoSet
+      .find(start, start + node.nodeSize, clickable)
+      .find((d) => d.from === d.to && d.spec.blockId === id);
+    if (chip) return chip.spec.hit as HiermarkAnnotationHit;
+  }
+  return null;
 }
 
 const EMPTY = valueOf(DecorationSet.empty, false, {});
@@ -227,6 +273,11 @@ function annotate(
             class: classes.join(" "),
             "data-annotation-type": hit.type,
             "data-annotation-id": hit.id,
+            // An inline annotation is editable text, so it cannot be a button
+            // element; one that opens a popover says so and names its key.
+            ...(type?.render
+              ? { "aria-haspopup": "dialog", "aria-keyshortcuts": "Alt+Enter" }
+              : {}),
           },
           spec,
         ),
@@ -234,10 +285,12 @@ function annotate(
     } else if (placement === "block-chip" || placement === "gutter") {
       const at = Math.max(index.charToPos[0] ?? index.end - 1, index.end - 1);
       decos.push(
-        Decoration.widget(at, () => chipEl(hit), {
+        Decoration.widget(at, () => chipEl(hit, !!type?.render), {
           side: 1,
           key: `anno-${hit.id}`,
           ignoreSelection: true,
+          // Enter / Space on the focused chip presses it; it is not an edit.
+          stopEvent: (event: Event) => event.type.startsWith("key"),
           ...spec,
         }),
       );
@@ -380,6 +433,28 @@ export const AnnotationLayer = Extension.create<AnnotationLayerOptions>({
     return { getContext: () => null };
   },
 
+  addKeyboardShortcuts() {
+    return {
+      // The keyboard way into an annotation's popover: with the caret in an
+      // inline annotation (a citation, a mention) or in a block that has a
+      // chip. Chips are also plain buttons, reachable with Tab.
+      "Alt-Enter": () => {
+        const ctx = this.options.getContext();
+        const { state, view } = this.editor;
+        const value = annotationLayerKey.getState(state);
+        if (!ctx?.onOpen || !value) return false;
+        const hit = hitAtCaret(value, state.doc, state.selection.head);
+        if (!hit) return false;
+        const el = view.dom.querySelector<HTMLElement>(
+          `[data-annotation-id="${CSS.escape(hit.id)}"]`,
+        );
+        if (!el) return false;
+        ctx.onOpen(hit, el, { keyboard: true });
+        return true;
+      },
+    };
+  },
+
   addProseMirrorPlugins() {
     const getContext = this.options.getContext;
     return [
@@ -412,7 +487,8 @@ export const AnnotationLayer = Extension.create<AnnotationLayerOptions>({
               const hit = value?.hitsById.get(id);
               const ctx = getContext();
               if (hit && ctx?.onOpen) {
-                ctx.onOpen(hit, el);
+                // `detail === 0` is a click made with Enter / Space on a chip.
+                ctx.onOpen(hit, el, { keyboard: event.detail === 0 });
                 return true;
               }
               return false;
