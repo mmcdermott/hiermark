@@ -486,8 +486,7 @@ describe("HiermarkCanvas", () => {
     });
   });
 
-  it("does not navigate on Alt+Arrow originating from inside the editor", async () => {
-    const onActiveChange = vi.fn();
+  describe("keys that leave an editor (#179)", () => {
     const surfaces = {
       s_root: surface("s_root", "# Root\n\n## A", "Root"),
       s_a: surface("s_a", "# A branch", "A"),
@@ -495,23 +494,81 @@ describe("HiermarkCanvas", () => {
     const edges: HiermarkBranchEdge[] = [
       { id: "e_a", fromSurfaceId: "s_root", fromBlockId: "blk_A", toSurfaceId: "s_a", order: 0 },
     ];
-    const { container } = render(
-      <HiermarkCanvas
-        rootSurfaceId="s_root"
-        surfaces={surfaces}
-        branchEdges={edges}
-        handlers={makeHandlers()}
-        onActiveChange={onActiveChange}
-      />,
-    );
-    let editorEl: Element | null = null;
-    await waitFor(() => {
-      editorEl = container.querySelector(".hiermark-editor .ProseMirror");
-      expect(editorEl).not.toBeNull();
+    const mount = async () => {
+      const onActiveChange = vi.fn();
+      const { container } = render(
+        <HiermarkCanvas
+          rootSurfaceId="s_root"
+          surfaces={surfaces}
+          branchEdges={edges}
+          handlers={makeHandlers()}
+          onActiveChange={onActiveChange}
+        />,
+      );
+      let editorEl: HTMLElement | null = null;
+      await waitFor(() => {
+        editorEl = container.querySelector<HTMLElement>(".hiermark-editor .ProseMirror");
+        expect(editorEl).not.toBeNull();
+      });
+      return { container, onActiveChange, editorEl: editorEl! };
+    };
+    const platform = (value: string) =>
+      vi.spyOn(window.navigator, "platform", "get").mockReturnValue(value);
+    afterEach(() => vi.restoreAllMocks());
+
+    it("Alt+Arrow from inside an editor moves between surfaces where it is not text movement", async () => {
+      platform("Linux x86_64");
+      const { container, onActiveChange, editorEl } = await mount();
+      fireEvent.keyDown(editorEl, { key: "ArrowRight", altKey: true, bubbles: true });
+      await waitFor(() =>
+        expect(onActiveChange).toHaveBeenCalledWith(expect.objectContaining({ surfaceId: "s_a" })),
+      );
+      // Focus follows to the card, as it does when the shortcut starts on a card.
+      expect(document.activeElement).toBe(container.querySelector('[data-surface-id="s_a"]'));
     });
-    // Alt+ArrowRight from inside the editor must not jump surfaces (word nav).
-    fireEvent.keyDown(editorEl!, { key: "ArrowRight", altKey: true, bubbles: true });
-    expect(onActiveChange).not.toHaveBeenCalled();
+
+    it("Alt+Arrow stays word navigation inside an editor on macOS", async () => {
+      platform("MacIntel");
+      const { onActiveChange, editorEl } = await mount();
+      fireEvent.keyDown(editorEl, { key: "ArrowRight", altKey: true, bubbles: true });
+      expect(onActiveChange).not.toHaveBeenCalled();
+    });
+
+    it("leaves a key the editor used itself alone", async () => {
+      platform("Linux x86_64");
+      const { onActiveChange, editorEl } = await mount();
+      editorEl.addEventListener("keydown", (e) => e.preventDefault(), { once: true });
+      fireEvent.keyDown(editorEl, { key: "ArrowRight", altKey: true, bubbles: true });
+      expect(onActiveChange).not.toHaveBeenCalled();
+
+      // Escape belongs to an open editor popover (a type-ahead, say) first.
+      editorEl.focus();
+      const popover = document.createElement("div");
+      popover.className = "hiermark-suggest-popover";
+      document.body.appendChild(popover);
+      const seen = vi.fn();
+      editorEl.addEventListener("keydown", seen, { once: true });
+      fireEvent.keyDown(editorEl, { key: "Escape", bubbles: true });
+      popover.remove();
+      // The canvas did not swallow the key: it reached the editor. (What the
+      // editor then does with Escape is its own business: it knows its real
+      // popovers, and this stand-in is only a class name.)
+      expect(seen).toHaveBeenCalled();
+    });
+
+    it("Escape moves focus from the editor to its card, and Enter goes back in", async () => {
+      const { container, editorEl } = await mount();
+      editorEl.focus();
+      // The editor never sees the key (ProseMirror would select the parent node).
+      const seen = vi.fn();
+      editorEl.addEventListener("keydown", seen, { once: true });
+      fireEvent.keyDown(editorEl, { key: "Escape", bubbles: true });
+      expect(seen).not.toHaveBeenCalled();
+      const card = container.querySelector<HTMLElement>('[data-surface-id="s_root"]')!;
+      expect(document.activeElement).toBe(card);
+      fireEvent.keyDown(card, { key: "Enter", bubbles: true });
+      await waitFor(() => expect(document.activeElement).toBe(editorEl));
+    });
   });
 
   it("activates an inactive expanded surface when you click into its body", async () => {

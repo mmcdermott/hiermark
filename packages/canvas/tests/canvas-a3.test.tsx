@@ -78,7 +78,7 @@ describe("canvas A3 — slots + a11y", () => {
     expect(container.querySelector('[data-surface-id="s_root"] .hiermark-editor')).not.toBeNull();
   });
 
-  it("sets aria-setsize / aria-posinset on sibling treeitems", async () => {
+  it("exposes each card's position among its column as data attributes (#161)", async () => {
     const { container } = render(
       <HiermarkCanvas
         rootSurfaceId="s_root"
@@ -110,9 +110,10 @@ describe("canvas A3 — slots + a11y", () => {
     await waitFor(() => {
       const a = container.querySelector('[data-surface-id="s_a"]');
       const b = container.querySelector('[data-surface-id="s_b"]');
-      expect(a?.getAttribute("aria-setsize")).toBe("2");
-      expect(a?.getAttribute("aria-posinset")).toBe("1");
-      expect(b?.getAttribute("aria-posinset")).toBe("2");
+      expect(a?.getAttribute("data-set-size")).toBe("2");
+      expect(a?.getAttribute("data-position")).toBe("1");
+      expect(b?.getAttribute("data-position")).toBe("2");
+      expect(a?.getAttribute("data-depth")).toBe("1");
     });
   });
 
@@ -276,9 +277,9 @@ describe("canvas A3 — keyboard navigation", () => {
       />,
     );
     const rootEl = () => container.querySelector('[data-surface-id="s_root"]');
-    await waitFor(() => expect(rootEl()?.getAttribute("aria-expanded")).toBe("true"));
+    await waitFor(() => expect(rootEl()?.getAttribute("data-collapsed")).toBe("false"));
     fireEvent.keyDown(canvasEl(container), { code: "KeyC", altKey: true });
-    await waitFor(() => expect(rootEl()?.getAttribute("aria-expanded")).toBe("false"));
+    await waitFor(() => expect(rootEl()?.getAttribute("data-collapsed")).toBe("true"));
   });
 });
 

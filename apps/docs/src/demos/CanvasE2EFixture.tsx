@@ -3,6 +3,7 @@ import {
   HiermarkCanvas,
   type HiermarkBranchEdge,
   type HiermarkCanvasHandlers,
+  type HiermarkCanvasSlots,
   type HiermarkSurface,
   type HiermarkSurfaceId,
 } from "@hiermark/canvas";
@@ -19,6 +20,11 @@ import {
  * Query parameters:
  * - `scenario=long` (default): a 60-paragraph root with one child branched from
  *   its heading. `scenario=siblings`: a short root with three sibling branches.
+ *   `scenario=deep`: three levels — a short root whose heading branches to
+ *   Alpha (which has a child of its own) and to Gamma (markdown full of escapes
+ *   and references), and whose paragraph branches to an EMPTY surface, Beta.
+ * - `header=input`: mount a host `SurfaceHeader` slot whose title is a text
+ *   input, as an app with click-to-rename titles does.
  * - `delay=<ms>`: how long create / reorder handlers take (default 80).
  */
 
@@ -84,6 +90,7 @@ function initialState(scenario: string): {
   surfaces: Record<HiermarkSurfaceId, HiermarkSurface>;
   branchEdges: HiermarkBranchEdge[];
 } {
+  if (scenario === "deep") return deepState();
   if (scenario === "siblings") {
     return {
       surfaces: {
@@ -101,6 +108,45 @@ function initialState(scenario: string): {
   };
 }
 
+function deepState(): ReturnType<typeof initialState> {
+  const alpha: HiermarkSurface = {
+    id: "s_a",
+    rootBlockId: "s_a_root",
+    title: "Alpha",
+    content: {
+      kind: "tiptap-json",
+      json: {
+        type: "doc",
+        content: [
+          { type: "paragraph", attrs: { dataBlockId: "blk_a1" }, content: text("Alpha body.") },
+        ],
+      },
+    },
+  };
+  return {
+    surfaces: {
+      s_root: shortRoot(),
+      s_a: alpha,
+      s_a1: child("s_a1", "Alpha detail"),
+      s_b: { ...child("s_b", "Beta"), content: { kind: "markdown", markdown: "" } },
+      s_c: {
+        ...child("s_c", "Gamma"),
+        content: {
+          kind: "markdown",
+          markdown:
+            "See \\[the proposal\\](https://example.org/p?a=1&amp;b=2): \\$5 and \\$10, AT&amp;T, a &lt; b, snake\\_case, 2\\*3\\*4, [a link](https://example.org) and $x_1$.",
+        },
+      },
+    },
+    branchEdges: [
+      edge("e_a", "s_a", 0),
+      edge("e_c", "s_c", 1),
+      { ...edge("e_b", "s_b", 0), fromBlockId: "blk_p0" },
+      { ...edge("e_a1", "s_a1", 0), fromSurfaceId: "s_a", fromBlockId: "blk_a1" },
+    ],
+  };
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function CanvasE2EFixture() {
@@ -112,6 +158,23 @@ export function CanvasE2EFixture() {
   const [surfaces, setSurfaces] = useState(initial.surfaces);
   const [branchEdges, setEdges] = useState(initial.branchEdges);
   const [saves, setSaves] = useState(0);
+  const slots = useMemo<HiermarkCanvasSlots | undefined>(
+    () =>
+      params.get("header") === "input"
+        ? {
+            SurfaceHeader: ({ item }) => (
+              <div style={{ padding: "8px 14px" }}>
+                <input
+                  className="fixture-title"
+                  aria-label="Title"
+                  defaultValue={item.surface.title}
+                />
+              </div>
+            ),
+          }
+        : undefined,
+    [params],
+  );
   const counter = useRef(0);
 
   const handlers = useMemo<HiermarkCanvasHandlers>(
@@ -197,6 +260,7 @@ export function CanvasE2EFixture() {
         surfaces={surfaces}
         branchEdges={branchEdges}
         handlers={handlers}
+        {...(slots ? { slots } : {})}
         onOperationError={(e) => console.error("canvas operation error", e.type, e)}
       />
     </div>

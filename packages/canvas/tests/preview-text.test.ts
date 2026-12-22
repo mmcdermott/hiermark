@@ -34,6 +34,44 @@ describe("previewText (#121)", () => {
     expect(md("Para <!-- hiermark:block=blk_1 -->\n\n\nnext   line")).toBe("Para next line");
   });
 
+  it("unescapes backslash escapes and decodes character references (#155)", () => {
+    expect(md("\\$5 and \\$10, snake\\_case\\_name and 2\\*3\\*4")).toBe(
+      "$5 and $10, snake_case_name and 2*3*4",
+    );
+    expect(md("AT&amp;T &amp; co; a &lt; b &gt; c &#36;1 &#x24;2 &quot;q&quot;")).toBe(
+      'AT&T & co; a < b > c $1 $2 "q"',
+    );
+    // Text typed to look like a link is escaped by the serializer: it reads as typed.
+    expect(md("See \\[the proposal\\](https://example.org/p?a=1&amp;b=2) now")).toBe(
+      "See [the proposal](https://example.org/p?a=1&b=2) now",
+    );
+    // An escaped ampersand is not a reference; an unknown name is left alone.
+    expect(md("\\&amp; and &bogus; and a\\\\b")).toBe("&amp; and &bogus; and a\\b");
+    // An escaped marker is text, not emphasis.
+    expect(md("\\*not emphasis\\* and \\# not a heading")).toBe(
+      "*not emphasis* and # not a heading",
+    );
+  });
+
+  it("reads links, images and math as their text (#155)", () => {
+    expect(
+      md('See [the *proposal*](https://example.org/a_(b)?x=1&y=2 "Title") and ![a cat](c.png)'),
+    ).toBe("See the proposal and a cat");
+    expect(md("Visit <https://example.org/a_b_c> or <u>this</u><br>")).toBe(
+      "Visit https://example.org/a_b_c or this",
+    );
+    expect(md("Inline $x_1 + y_2$ and $$E = mc^2$$ cost \\$5")).toBe(
+      "Inline x_1 + y_2 and E = mc^2 cost $5",
+    );
+    // Unescaped prices are not math.
+    expect(md("from $5 to $10")).toBe("from $5 to $10");
+  });
+
+  it("keeps code literal (#155)", () => {
+    expect(md("`a\\_b &amp; [x](y) $z$`")).toBe("a\\_b &amp; [x](y) $z$");
+    expect(md("```\n# not a heading \\* &lt;\n```\nafter")).toBe("# not a heading \\* &lt; after");
+  });
+
   it("reads tiptap-json text as-is and truncates to 240 characters", () => {
     expect(
       previewText({

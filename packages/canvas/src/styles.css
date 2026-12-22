@@ -272,6 +272,16 @@
   cursor: pointer;
   line-height: 1.5;
 }
+/* An empty surface still offers a target to open it. */
+.hiermark-surface-preview-empty {
+  display: block;
+  min-height: 1.5em;
+  font-style: italic;
+}
+/* An inactive compact card opens on a click anywhere outside its controls. */
+.hiermark-surface:not(.hiermark-surface-active):not(.hiermark-surface-mode-expanded) {
+  cursor: pointer;
+}
 
 .hiermark-surface-collapse {
   cursor: pointer;
@@ -322,6 +332,11 @@
 .hiermark-canvas:focus-visible {
   outline: 2px solid var(--hiermark-accent);
   outline-offset: -2px;
+}
+/* A card holding keyboard focus (Escape out of its editor, Alt+Arrow onto it). */
+.hiermark-surface:focus-visible {
+  outline: 2px solid var(--hiermark-accent);
+  outline-offset: 2px;
 }
 
 /* Outline (compact) mode ---------------------------------------------------- */

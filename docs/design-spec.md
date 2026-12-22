@@ -1409,6 +1409,13 @@ Mod+Shift+Enter  create sibling branch from same source block
 Esc              collapse popover / return focus to surface frame
 ```
 
+As implemented in `@hiermark/canvas`: `Esc` in an editor (with no popover open)
+moves focus to its surface card and `Enter` on a card moves it back in; the
+`Alt+Arrow` shortcuts work from a card everywhere and from inside an editor
+except on macOS, where Option+Arrow is word / line movement. Surface cards are
+labelled `role="group"` elements (the active one `aria-current="true"`), not
+`treeitem`s: a card contains an editor and buttons, which a tree item may not.
+
 All shortcuts should be configurable.
 
 ### 9.2 Accessibility
